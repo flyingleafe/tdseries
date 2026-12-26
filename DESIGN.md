@@ -119,10 +119,18 @@ Factory functions (also in `series.py`, re-exported at top level):
 
 ```python
 uniform(data, sr, *, dims=None, t_start=0.0, phase=0.0)      # dims default (None,…,"time")
+video(data, sr=None, *, timestamps=None, t_start=None, t_end=None, dims=None)
 events(timestamps, values=None, *, dims=None, t_start=None, t_end=None)
 spans(starts, ends, values=None, *, ids=None, t_start=None, t_end=None, dims=None)
 wrap(data, dims=None, indexes=None)                          # atemporal; dims default all-None
 ```
+
+`video` returns an ordinary Series, with THW or THWC dimensions by default.
+A constant `sr` uses `GridIndex`; `timestamps` uses `StampIndex` for exposure
+times, without interpreting gaps as longer display intervals. Provide exactly
+one of these. `t_end` is only for timestamped video. To represent the interval
+for which an image was visible, use `spans` with explicit display bounds.
+File decoding belongs to the reader, not the time algebra.
 
 `events`/`spans` with `values=None` build index-only Series (`data=None`,
 `dims=("time",)`). Mark timestamp arrays in nanoseconds with `td.ticks(array)`.

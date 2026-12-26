@@ -1,169 +1,175 @@
 # tdseries
 
-Immutable pytree frames of tensors with **named, indexed dimensions**, where
-**time** is a first-class dimension stored in exact int64 ticks (nanoseconds).
+**Cut video, audio, sensor readings and annotations on one timeline.** Keep each
+track at its native rate. Ask for the two seconds around a robot's turn, or
+cut a spoken phrase out of a video without converting seconds to array offsets.
 
-Built for bundling media signals with co-recorded telemetry *and* the static
-geometry that shares their non-time dimensions — e.g. multichannel audio
-`(mic, time)` together with microphone positions `(mic, 3)`, rotor speeds
-`(rotor, time)` together with rotor positions `(rotor, 3)`:
+```sh
+pip install tdseries
+```
+
+Python 3.11+ · NumPy by default · PyTorch and JAX arrays supported
+
+## Try it in a notebook
+
+The zeros stand in for arrays from your camera and audio recorder.
 
 ```python
+import numpy as np
 import tdseries as td
 
-frame = td.Frame({
-    "audio":     td.uniform(audio_8xT, sr=44100, dims=("mic", "time")),
-    "mic_pos":   td.wrap(pos_8x3, dims=("mic", None)),
-    "rps":       td.events(stamps, rps_4xM, dims=("rotor", "time")),
-    "rotor_pos": td.wrap(rpos_4x3, dims=("rotor", None)),
-    "vad":       td.spans(starts, ends),
-    "recording_id": "FLY124",
+rgb = np.zeros((120, 90, 160, 3), dtype=np.uint8)
+recording = td.Frame({
+    "video": td.video(rgb, 30),
+    "audio": td.uniform(np.zeros(4 * 16_000, dtype=np.float32), 16_000),
+    "speed": td.events([0.1, 1.3, 2.7], np.array([0.0, 0.4, 0.8]), t_end=4),
+    "words": td.spans([0.8, 2.2], [1.4, 3.1], np.array(["turn", "left"])),
 })
 
-sub  = frame.slice["mic", 0]     # audio -> (T,), mic_pos -> (3,): same mic
-clip = frame.time[1.0:4.5]       # seconds; all temporal leaves cut exactly
-raw  = frame.ticks[a:b]          # exact int64 tick window
-rps  = frame["rps"]              # self-contained absolute-time Series
+clip = recording.time[1:3]
+assert clip["video"].shape[0] == 60
+assert clip["audio"].shape == (32_000,)
+assert clip["words"].data.tolist() == ["turn", "left"]
+assert np.shares_memory(clip["video"].data, rgb)
+clip  # compact table in Jupyter, without formatting the pixel arrays
 ```
 
-## The model
+The clip keeps its absolute times. The first word now spans `[1, 1.4)`; the
+second spans `[2.2, 3)`. A cut through a frame or word can put it in both
+halves. Rejoining resolves the shared boundary rather than duplicating it:
 
-A *dimension* is a name plus a domain; every tensor axis carrying the name has
-an **index** mapping positions into that domain. Slices are expressed in
-domain coordinates and translated per-tensor — which is how tensors of
-*different lengths* share one dimension:
-
-| Index | Domain | Example |
-|---|---|---|
-| `RangeIndex` (default) | positions | `mic`, `rotor` |
-| `LabelIndex` | hashable labels | mic serial numbers |
-| `GridIndex` | int64 ticks, uniform grid + sub-sample phase | audio |
-| `StampIndex` | int64 ticks, sorted point events | RPS, IMU |
-| `SpanIndex` | int64 ticks, half-open intervals with identity tags | VAD |
-
-Time is exact: all anchors and cut points are int64 tick counts, `shift` is
-O(1), and the algebra satisfies, at the sample level and without tolerances,
-
-```
-x.ticks[a:b].concat(x.ticks[b:c]) == x.ticks[a:c]
+```python
+assert recording.time[:1.013].concat(recording.time[1.013:]) == recording
 ```
 
-for any tick cut points — including sub-sample cuts through audio and cuts
-through the middle of a VAD span (split spans re-merge via identity tags).
+![Two seconds selected from a narrated video, with the matching waveform and clipped transcript](https://raw.githubusercontent.com/flyingleafe/tdseries/v0.3.1/docs/preview.png)
 
-Frame structure and indexes are immutable. Extracted entries carry absolute
-time. Payloads and arbitrary Python metadata are borrowed, not deep-copied:
-avoid mutating a shared array in place.
+[Build the interactive guide](#development) · [Guide source](https://github.com/flyingleafe/tdseries/blob/master/docs/index.qmd) · [API contract](https://github.com/flyingleafe/tdseries/blob/master/DESIGN.md) · [Benchmarks](#performance)
 
-## Time units and migration from 0.2
+## Four recordings to explore
 
-**Bare numbers mean seconds**, including integers and NumPy arrays. This is
-a breaking change for integer inputs to `shift`, `t_start`/`t_end`, event
-times, span edges, `time_to_position` and interpolation queries. There is
-no magnitude heuristic. In particular, `shift(1)` now means one second.
+Each script generates its inputs or uses the included six-second synthetic
+narration. No external datasets or credentials. Clone the repository for the
+example scripts and their fixtures.
 
-| If you used nanoseconds | Write |
+```sh
+git clone https://github.com/flyingleafe/tdseries.git
+cd tdseries
+uv run python examples/robotics.py
+uv run python examples/annotated.py
+uv run python examples/dropped_frames.py
+uv run --with av python examples/seek_video.py
+```
+
+| Example | What to look for |
 |---|---|
-| `x.shift(n)` | `x.shift_ticks(n)` or `x.shift(td.ticks(n))` |
-| `td.uniform(data, sr, t_start=n)` | `td.uniform(data, sr, t_start=td.ticks(n))` |
-| `td.events(ns, values)` | `td.events(td.ticks(ns), values)` |
-| `td.spans(a, b)` | `td.spans(td.ticks(a), td.ticks(b))` |
-| `x.interpolate(ns)` | `x.interpolate(td.ticks(ns))` |
+| [Robot log](https://github.com/flyingleafe/tdseries/blob/master/examples/robotics.py) | Correct a device clock offset, cut 30 fps RGB, four microphones and irregular IMU together, then reject stale readings during a dropout. |
+| [Narrated video](https://github.com/flyingleafe/tdseries/blob/master/examples/annotated.py) | Cut through two phrases, keep their text, rebase a clip for export and reassemble nine chunks. |
+| [Dropped frames](https://github.com/flyingleafe/tdseries/blob/master/examples/dropped_frames.py) | Ask which images were **captured** versus which image was **visible** during a 20 ms gap. |
+| [Compressed MP4](https://github.com/flyingleafe/tdseries/blob/master/examples/seek_video.py) | Seek from a keyframe with PyAV, read RGB only on demand and compare the chunks with sequential decoding. Accepts a short constant-rate file as an argument. |
 
-`td.ms` and `td.us` also accept scalars and arrays. `x.time[1:2]` and
-`x.ticks[a:b]` are unchanged. Scalar tick anchors such as `x.t_start_ticks`
-retain their unit when passed straight back or offset by a Python integer.
-After converting to a plain integer or NumPy array, mark the unit explicitly.
-Low-level `TimeIndex.slice`/`shift`, tick fields and `GridIndex.create(dur=...)`
-still use ticks.
-
-## Inspect and stream one recording
-
-`frame` and `frame["audio"]` have compact text and notebook displays.
-`frame.dims` reports the distinct sizes per axis and `frame.schema` describes
-Series leaves by dotted path without reading samples. Frame keys complete in
-IPython.
+### Choose the video clock
 
 ```python
-clip = frame.window(offset=1, duration=td.ms(250))  # relative to frame start
-for chunk in frame.select(["audio", "rps"]).windows(4, stride=2):
-    process(chunk)
-
-# Include a short final window. Read and consume one chunk at a time.
-for chunk in td.windows(frame, 5, partial=True, keys=["audio"]):
-    write_result(chunk)
+camera = td.video(rgb, (30_000, 1001))               # exact fractional rate
+captures = td.video(rgb, timestamps=td.ms(pts_ms))   # irregular capture times
 ```
 
-`windows` defaults to complete windows, with stride equal to duration. Grid
-cells and spans straddling a cut appear in both adjacent windows. Use
-`td.concat(parts)` to reassemble non-overlapping, contiguous time windows
-in memory: it resolves seams and joins each payload once. Don't accumulate
-a growing prefix with repeated binary concatenation.
+`video` accepts decoded arrays or a sliceable reader, not a filename. The
+standard layouts are `(time, height, width)` and `(time, height, width, channel)`.
+Specify `dims` for channels-first tensors, batches or multiple resolutions.
+Shared positional names imply equal sizes: use distinct spatial axis names
+for cameras of different resolutions. For explicit display intervals use
+`td.spans(starts, ends, rgb, dims=camera.dims)`.
 
-A `Series` can wrap a memory map or a `td.Sliceable` reader with `shape`,
-`ndim`, `dtype` and tuple indexing. Basic slicing reads only the requested
-positions; advanced selections require support for those selectors. For
-indexes that also live out of core, implement `td.FrameSource` with
-`t_start_ticks`, `t_end_ticks` and `read_ticks(a_ticks, b_ticks, *, keys=None)`
-returning a `Frame`. `td.windows` pulls from it without a scheduler or cache.
-
-## Align and combine
+### Align only when you need paired values
 
 ```python
-audio = frame["audio"]
-speed = frame["rps"].resample_on(audio, kind="previous")
-left, right = td.align(a, b, to=a, domain="union", fill=0)
-mix = 0.5 * left + 0.3 * right
+# Use the full track so the last observation before a clip is available.
+speed = recording["speed"].resample_on(recording["video"], kind="previous", fill="nan")
+paired = recording.with_entry("speed", speed)
+for chunk in paired.select(["speed", "audio"]).windows(1, stride=0.5):
+    print(chunk.t_start, chunk["speed"].shape)
 ```
 
-`td.apply(fn, *series)` and arithmetic match axes by name. Shared indexes
-must agree, including time; no samples are implicitly dropped. Name anonymous
-axes before broadcasting different layouts. Use `linear`, `nearest` or
-`previous` for point sampling, not as an anti-aliasing filter. `interpolate`
-returns NumPy float64 as before. `resample` and `resample_on` keep the
-backend and floating dtype. `resample` covers the exact original duration,
-so a partial final cell can add a sample and an empty domain stays empty.
+`previous` holds the last value; it doesn't detect stale sensors. `nearest`
+can look ahead. `linear` interpolates point values, not a band-limited
+signal. Use `td.align` to choose an intersection or union explicitly.
+`td.apply` and Series arithmetic broadcast by dimension name and require
+matching shared indexes. No implicit time joins.
 
-## Framed transforms
+### Read a window, not the whole file
 
-Pass the numerical kernel and describe its window geometry separately:
+- `frame.time[a:b]` uses absolute seconds. `frame.window(offset=2, duration=1)`
+  starts two seconds into the recording. `.ticks[a:b]` uses exact nanoseconds.
+- `frame.schema`, `frame.dims` and notebook key completion inspect metadata.
+  `.sel["mic", "front_left"]` can select a microphone and its position together.
+- `td.windows(source, 5, keys=["audio"], partial=True)` projects **before**
+  reading, including the short tail. Implement `td.FrameSource` for external
+  indexes, or put a `td.Sliceable` reader or memory map in a `Series`.
+- `td.concat(parts)` joins each payload once. It materializes the result;
+  consume windows directly for bounded memory. Structure and indexes are
+  read-only; payloads and arbitrary metadata are shared, not deep-copied.
+- `td.Framed` describes a local kernel's window, padding and hop. Pass
+  `output_ticks=(a, b)` to `Series.transform` on the original recording to
+  read context without restarting the hop at a cut. See the [guide](https://github.com/flyingleafe/tdseries/blob/master/docs/index.qmd).
 
-```python
-spec = td.Framed(win=1024, hop=256, center=True)
-features = audio.transform(stft, time=spec, dims=("mic", "freq", "time"))
-part = audio.transform(stft, time=spec, dims=features.dims, output_ticks=(a, b))
+## Performance
+
+Local measurements on an Intel Core Ultra 7 165U, Python 3.12.13, NumPy 2.5.0
+and PyAV 19.1.0. Median per call across seven warm batches. Synthetic fixtures;
+construction excluded except where stated. These are examples, not throughput
+claims about arbitrary codecs, storage or resolutions.
+
+| Workload | Measured time |
+|---|---:|
+| 1 s view of a 60 s robot log, all tracks | 50 µs |
+| Match IMU readings to all 1,800 camera frames | 139 µs |
+| 2 s view of narrated video, audio and subtitles | 54 µs |
+| Reassemble nine narrated cuts, including pixel copies | 828 µs |
+| Query a 20 ms gap in 4.8 s / 480 s of irregular video | 35 / 34 µs |
+| Open, index packets and close an 8 s MP4 | 357 µs |
+| Project just the gyro from that recording, zero frames decoded | 18 µs |
+| Seek and return six RGB frames, 6 / 18 / 30 frames decoded | 453 / 501 / 836 µs |
+
+In-memory cuts above return **views**, not freshly decoded pixels. The MP4
+recipe uses MPEG-4 Part 2 at 160×96, 30 fps, with a keyframe every second.
+Opening scans the packets; each cut seeks independently. Reproduce with:
+
+```sh
+uv run --with av python -m benchmarks.multimodal --mp4
+uv run python benchmarks/windows.py  # fixed window at two index sizes
 ```
 
-`stft` here is your array function, including its own padding. For a bounded
-read, pass the **original** Series and absolute output ticks; don't slice
-the input first. This preserves global hop alignment and trims context.
-Use `spec.output_index(audio.tindex)` to get bounds without computing data.
-`spec.required_input(audio.tindex, a, b)` gives the input tick window, and
-`spec_a >> spec_b` composes stages. Kernels must be local and independent
-of chunk position; circular padding and whole-recording statistics aren't.
+## Installation and compatibility
 
-`tdseries` owns time and dimension semantics within a recording. Use
-[dload](https://github.com/flyingleafe/dload) for datasets, shuffling and
-batching, and [tdplot](https://github.com/flyingleafe/tdplot) for plotting.
+For a local install from the checkout, use `pip install -e .`. The core
+has no decoder, plotting or training-pipeline dependency. See
+[tdplot](https://github.com/flyingleafe/tdplot) for visualization and
+[dload](https://github.com/flyingleafe/dload) for dataset management.
 
-See [`DESIGN.md`](./DESIGN.md) for the full contract.
+**Migrating from 0.2:** bare integers now mean seconds, just like floats.
+Wrap nanosecond timestamp arrays and bounds with `td.ticks(...)`, or call
+`shift_ticks(n)`. `td.ms` and `td.us` accept scalars or arrays. Scalar tick
+anchors keep their unit through Python integer offsets. `interpolate` returns
+NumPy float64; `resample` keeps the backend and floating dtype and covers
+the full domain, including a partial last cell. An empty domain stays empty.
 
 ## Development
 
 ```sh
-nix develop        # or: uv sync
+uv sync
 uv run pytest
-uv run python benchmarks/windows.py  # fixed window at two recording sizes
+# Build and serve the interactive guide (requires FFmpeg and Quarto):
+uv run python -m docs.prepare
+quarto render docs/index.qmd
+uv run python -m http.server 8000 --bind 127.0.0.1 --directory docs
 ```
 
-`nix develop` provides Python + uv and pre-commit hooks (ruff, ruff-format,
-pyright). Data leaves may be any Array-API array — numpy, torch, JAX, CuPy, …
-— dispatched through [`array-api-compat`](https://github.com/data-apis/array-api-compat);
-torch stays optional (`uv sync --extra torch`). The time/dimension index layer
-is numpy-`int64` regardless of the payload backend.
+Open <http://127.0.0.1:8000/>. The rendered `docs/index.html` embeds the
+media and window data. Serve it over HTTP(S), including on localhost:
+Quarto's Observable runtime does not support `file://`.
 
-## Lineage
-
-Extracted from the `utils.data` module of the harmonic-noise-suppression
-research project; the tick/phase arithmetic and the slice/concat/shift
-invariants are ported from there, the named-dimension frame model is new.
+`nix develop` supplies the hooked development shell. See [DESIGN.md](https://github.com/flyingleafe/tdseries/blob/master/DESIGN.md)
+for the time algebra and [ROADMAP.md](https://github.com/flyingleafe/tdseries/blob/master/ROADMAP.md) for scope. tdseries grew out
+of research on harmonic noise suppression in drone recordings.

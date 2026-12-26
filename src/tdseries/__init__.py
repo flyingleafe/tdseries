@@ -42,7 +42,7 @@ from .indexes import (
     TimeIndex,
     normalize_rate,
 )
-from .series import Series, events, spans, uniform, wrap
+from .series import Series, events, spans, uniform, video, wrap
 from .windows import FrameSource, windows
 
 __all__ = [
@@ -76,6 +76,7 @@ __all__ = [
     "ticks_to_secs",
     "uniform",
     "us",
+    "video",
     "windows",
     "wrap",
 ]

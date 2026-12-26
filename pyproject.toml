@@ -1,7 +1,8 @@
 [project]
 name = "tdseries"
-version = "0.3.0"
-description = "Immutable pytree frames of tensors with named, indexed dimensions — time as a first-class tick-exact dimension"
+version = "0.3.1"
+description = "Slice and align video, audio, sensor readings and annotations on a shared timeline."
+keywords = ["multimodal", "time-series", "robotics", "video", "audio", "sensor-fusion"]
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -11,11 +12,17 @@ dependencies = [
     "array-api-compat>=1.9",
 ]
 
+[project.urls]
+Homepage = "https://github.com/flyingleafe/tdseries"
+Documentation = "https://github.com/flyingleafe/tdseries#readme"
+Issues = "https://github.com/flyingleafe/tdseries/issues"
+
 [project.optional-dependencies]
 torch = ["torch>=2.0"]
 
 [dependency-groups]
 dev = [
+    "av>=16",
     "pytest>=8.0",
     "hypothesis>=6.100",
     "ruff>=0.4",

@@ -1,0 +1,334 @@
+---
+title: "One timeline for video, audio and sensors"
+subtitle: "A hands-on guide to tdseries"
+format:
+  html:
+    toc: true
+    toc-title: "In this guide"
+    embed-resources: true
+    theme: cosmo
+    code-copy: true
+    code-overflow: wrap
+    link-external-newwindow: true
+    smooth-scroll: true
+execute:
+  echo: false
+---
+
+A camera records images, a microphone records samples and a transcript records intervals. Keep those representations. Put the tracks in a `Frame` and cut them together by time. You only need a common sample rate if a later calculation calls for one.
+
+## Cut a narrated movie
+
+Move the selection, then play it. A cut can start mid-word. The sound is cut at the selected time; the caption keeps its text but loses the part of its interval outside the selection.
+
+```{=html}
+<style>
+@media(max-width:768px){
+  #quarto-content.page-columns {width:100%;grid-template-columns:[screen-start] 1rem [screen-start-inset page-start page-start-inset body-start-outset body-start body-content-start] minmax(0,1fr) [body-content-end body-end body-end-outset page-end-inset page-end screen-end-inset] 1rem [screen-end]}
+  main :not(pre)>code {white-space:normal;overflow-wrap:anywhere}
+  main pre code span {overflow-wrap:anywhere}
+}
+#scene {background:#111e30;color:#f2f6fc;border:1px solid #30445d;border-radius:14px;padding:clamp(14px,3vw,24px);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:1rem 0 1.2rem;box-shadow:0 7px 24px #12223618}
+#scene .rowline {display:flex;align-items:center;justify-content:space-between;gap:.7rem;flex-wrap:wrap}
+#scene #code {color:#8ae4d4;font:600 1em ui-monospace,monospace}
+#scene button {font:600 .9em system-ui;background:#93eddd;color:#112337;border:0;border-radius:6px;padding:.48rem .8rem;cursor:pointer}
+#scene button:disabled {opacity:.5}
+#scene .pair {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:1.2em;margin:1em 0;align-items:center}
+#scene video {width:100%;aspect-ratio:16/9;border-radius:8px;border:1px solid #3d5165;box-sizing:border-box;display:block}
+#scene small {display:block;color:#a9c1d6;font-size:.85em}
+#scene .cue {margin-top:.7em;border-left:3px solid #f8c56a;padding-left:.7em}
+#scene .kicker {font-size:.7em;letter-spacing:.12em;font-weight:700;color:#a9c1d6}
+#scene svg {display:block;width:100%;height:62px;margin:.4rem 0}
+#scene input {display:block;width:100%;margin:0;accent-color:#93eddd;cursor:ew-resize}
+#scene .rule {border-top:1px solid #37495d;padding-top:.85em;margin:.6em 0}
+#scene .scale {font-size:.8em;color:#a9c1d6;margin-top:4px}
+@media(max-width:540px){#scene .pair {grid-template-columns:1fr;gap:.7em}#scene .cue {display:flex;gap:.6rem;flex-wrap:wrap}#scene {font-size:14px}}
+</style>
+<div id="preview-note">Loading the clip explorer… If you opened the HTML file directly, <a href="https://github.com/flyingleafe/tdseries#development">serve the guide over HTTP</a> to enable playback and selection.</div>
+<div id="scene">
+  <div class="rowline"><span id="code"></span><button id="play" disabled>Play selection</button></div>
+  <div class="pair">
+    <video playsinline preload="auto" aria-label="Two dots switch sides during the last phrase"></video>
+    <div><div class="kicker">TRANSCRIPT · ABSOLUTE TIME</div><div id="phrases" aria-live="polite"></div></div>
+  </div>
+  <div class="rowline rule"><span id="counts"></span><small>24 fps · 22,050 Hz</small></div>
+  <svg viewBox="0 0 600 60" preserveAspectRatio="none" role="img" aria-label="Audio peaks with a two-second selection">
+    <rect id="band" y="0" height="60" width="200" fill="#214458"/>
+    <path id="peaks" stroke="#91c7d4" stroke-width="1.3"/>
+    <path id="brackets" stroke="#93eddd" stroke-width="2"/>
+    <path id="cursor" stroke="#f8c56a" stroke-width="2"/>
+  </svg>
+  <input id="offset" aria-label="Window start in seconds" type="range" min="0" max="4" step="0.1" value="2.5">
+  <div class="rowline scale"><span>0 s</span><label for="offset">Move the 2 s window</label><span>4 s</span></div>
+</div>
+```
+
+```{ojs}
+//| output: false
+fixture = FileAttachment("_demo.json").json()
+player = {
+  const get = id => document.querySelector(`#scene ${id}`)
+  const video = get("video"), button = get("#play")
+  video.src = "data:video/webm;base64," + fixture.webm
+  const wave = fixture.peaks.map((p,i) => `M${2*i+1} ${30-28*p}v${Math.max(1,56*p)}`).join("")
+  get("#peaks").setAttribute("d",wave)
+  const cursor = t => get("#cursor").setAttribute("d",`M${t*100} 0V60`)
+  let clip, timer
+  const pause = () => {
+    cancelAnimationFrame(timer)
+    video.pause()
+    button.textContent = "Play selection"
+  }
+  const tick = () => {
+    cursor(Math.min(video.currentTime,clip.end))
+    if (video.currentTime >= clip.end || video.ended) pause()
+    else timer = requestAnimationFrame(tick)
+  }
+  button.onclick = async () => {
+    if (!video.paused) {pause(); return}
+    video.currentTime = clip.start
+    try { await video.play() }
+    catch (error) { if (error.name === "AbortError") return; throw error }
+    button.textContent = "Stop"
+    tick()
+  }
+  video.onloadedmetadata = () => {video.currentTime = clip.start; button.disabled = false}
+  video.onerror = () => {button.textContent = "WebM unavailable"; button.disabled = true}
+  const update = () => {
+    pause()
+    clip = fixture.windows[Math.round(10 * get("#offset").valueAsNumber)]
+    if (video.readyState) video.currentTime = clip.start
+    get("#code").textContent = `movie.time[${clip.start.toFixed(1)}:${clip.end.toFixed(1)}]`
+    get("#counts").textContent = `${clip.frames} frames · ${clip.samples.toLocaleString("en-US")} samples`
+    get("#band").setAttribute("x",clip.start*100)
+    get("#brackets").setAttribute("d",`M${clip.start*100} 0V60 M${clip.end*100} 0V60`)
+    cursor(clip.start)
+    get("#phrases").replaceChildren(...clip.cues.map(([a,b,text]) => {
+      const row=document.createElement("div"), time=document.createElement("small")
+      row.className="cue"
+      time.textContent=`${a.toFixed(1)} – ${b.toFixed(1)} s`
+      row.append(time,text)
+      return row
+    }))
+  }
+  get("#offset").oninput = update
+  update()
+  document.querySelector("#preview-note").hidden = true
+  invalidation.then(pause)
+  return true
+}
+```
+
+Try **0.1 s**. Why does a two-second clip at 24 fps contain **49** frames? It touches a partial frame at each edge. The counts and captions for all 41 positions come from `tdseries` slicing the original arrays in Python. The browser plays a compressed preview, so playback timing is approximate.
+
+### Run locally
+
+Use Python 3.11 or newer and `pip install tdseries` for the library. `td.video` is available from 0.3.1. For the example scripts and narration, clone the repository; `uv` installs the project when running each command.
+
+```bash
+git clone https://github.com/flyingleafe/tdseries.git
+cd tdseries
+uv run python examples/annotated.py
+```
+
+In a notebook using the checkout as its working directory, install with `%pip install -e .` and start with:
+
+```python
+import numpy as np
+import tdseries as td
+from examples.annotated import make_recording
+
+movie = make_recording()
+clip = movie.time[2.5:4.5]
+print(clip["captions"].timestamps)
+print(clip["captions"].data)
+```
+
+```text
+[[2.5 3. ]
+ [3.8 4.5]]
+['Blue on the right.' 'Now, switch places.']
+```
+
+Each entry is a `Series` containing data, dimensions and indexes. Here is how to construct the same structure from your own decoded arrays and phrase boundaries:
+
+```python
+video = td.video(rgb, 24)  # time, height, width, channel
+movie = td.Frame({
+    "video": video,
+    "audio": td.uniform(samples, 22_050),
+    "captions": td.spans(starts, ends, np.array(phrases),
+                         t_start=video.t_start_ticks, t_end=video.t_end_ticks),
+})
+```
+
+The included [example](https://github.com/flyingleafe/tdseries/blob/master/examples/annotated.py) synthesizes the pixels in NumPy. The bundled mono narration is original text spoken by eSpeak NG 1.52 (`en-us`, 152 words/minute). Caption bounds mark whole phrases. For word-level cuts, supply one span per word instead.
+
+### Time and identity
+
+- `movie.time[2:4]` uses **absolute seconds**. `movie.window(offset=2, duration=2)` is relative to the movie's start. They coincide only when the origin is zero.
+- `td.ms(250)`, `td.us(10)` and `td.ticks(123)` express other units. Use `td.ticks(array)` for nanosecond arrays. Don't convert an epoch-scale integer anchor to float seconds to make an exact cut.
+- A `Frame` covers the hull of its temporal entries. If a requested window falls entirely outside a track, that entry can be absent. Declare `t_start` and `t_end` for sparse tracks when silent periods are part of the recording.
+- A clip keeps absolute time. `clip.shift_ticks(-clip.t_start_ticks)` moves it to zero, sharing its data.
+
+```python
+# Split inside the first phrase, between video frame edges.
+left, right = movie.time[:0.73], movie.time[0.73:]
+assert left.concat(right) == movie
+```
+
+Adjacent cuts share the boundary image. Split captions keep their identity tags, so the join restores one caption rather than two. Independently loaded cues need stable, distinct IDs if you want to rejoin them this way. `td.concat` joins parts end to end; it is not a timestamp-based merge and it cannot recover unobserved pixels across a gap.
+
+## Match sensors to exposures
+
+A robot's four microphones record at 16 kHz. Its camera runs at 30 fps. An IMU on another clock reports about 200 times per second, except for a 100 ms dropout. [Run this example](https://github.com/flyingleafe/tdseries/blob/master/examples/robotics.py) with `uv run python examples/robotics.py`.
+
+```python
+from examples.robotics import make_recording, imu_at_camera
+
+log = make_recording()
+clip = log.window(offset=2, duration=1)
+front = clip.sel["mic", "front_left"]
+assert front["audio"].shape == (16_000,)
+assert front["mic_pos"].shape == (3,)
+```
+
+The same label selected a waveform and the microphone position. Time slicing alone leaves static geometry untouched. `log.dims` lists sizes per named dimension; `log.schema` gives leaf shapes, dtypes, index kinds and exact bounds without reading the pixel data.
+
+The example corrects a **known constant offset** with `imu.shift(host_minus_imu)`. It does not estimate drift or infer an offset from the signals. Once clocks agree, match the IMU to each frame's left edge:
+
+```python
+imu = log["imu"].resample_on(log["camera"], kind="previous", fill="nan")
+```
+
+Use the full IMU track, not a pre-cut window that may have discarded the preceding observation. `previous` never chooses a future reading at the tick resolution. It *will* reuse a stale one. The example resamples row IDs the same way, then checks the age of the selected sample:
+
+```python
+values, rows, age = imu_at_camera(log)
+fresh = (rows >= 0) & (age <= td.ms(20))
+assert np.flatnonzero(~fresh).tolist() == [0, 76, 77, 78]
+```
+
+Frame 0 predates the first reading. During the dropout, three frames would have inherited observations 36–103 ms old. This is a policy choice for the application, not a library default.
+
+| Need | Operation |
+|---|---|
+| Crop tracks at their own rates | `log.window(2, 1)` |
+| Evaluate one track at another's coordinates | `a.resample_on(b, kind="nearest")` |
+| Keep only shared time, on a chosen grid | `a, b = td.align(a, b, to=a)` |
+| Mix clips over their combined domain | `a, b = td.align(a, b, to=a, domain="union", fill=0)` |
+| Compute on matching indexes | `0.5 * a + 0.5 * b` or `td.apply(fn, a, b)` |
+
+Arithmetic broadcasts by **name**, not position. Different names can produce large outer products. Select channels before computing. Point interpolation is not an anti-aliasing filter or a motion-compensated video resampler.
+
+## Choose the right video clock
+
+`td.video` accepts arrays and lazy readers. It does not inspect pixel values, rearrange axes, infer a color space or decode a filename. Its default shape is `(time, height, width)` or `(time, height, width, channel)`. Use `dims=("time", "channel", "height", "width")` for channels-first frames. With different camera resolutions, give the spatial axes distinct names.
+
+### Constant rate
+
+```python
+# 29.97 is not the exact rate of this camera.
+camera = td.video(rgb, (30_000, 1001))
+```
+
+A grid stores a rate, phase, count and time bounds rather than one timestamp per frame. Use the rational rate from the file. On 0.3.0 the equivalent is `td.uniform(rgb, (30_000, 1001), dims=("time", "height", "width", "channel"))`.
+
+### Irregular captures vs display intervals
+
+A camera captures at 0, 40 and 120 ms. There is no capture at 80 ms. For analysis use presentation timestamps (PTS) in **display order**. For playback explicitly model how long each image is held.
+
+```python
+pixels = np.zeros((3, 18, 32), dtype=np.uint8)
+pts = td.ms([0, 40, 120])
+captured = td.video(pixels, timestamps=pts, t_end=td.ms(160))
+visible = td.spans(pts, td.ms([40, 120, 160]), pixels, dims=captured.dims)
+assert captured.time[0.08:0.10].shape[0] == 0
+assert visible.time[0.08:0.10].shape[0] == 1
+```
+
+The same pixels answer both questions. In this example display holds until the next capture. If the file specifies frame durations, use those instead. The [dropped-frame example](https://github.com/flyingleafe/tdseries/blob/master/examples/dropped_frames.py) checks both tracks across many cuts.
+
+## Read a compressed file
+
+```bash
+uv run --with av python examples/seek_video.py
+# Or pass a short constant-rate MP4 as the last argument.
+```
+
+The [PyAV recipe](https://github.com/flyingleafe/tdseries/blob/master/examples/seek_video.py) implements a `td.Sliceable` with `shape`, `ndim`, `dtype` and tuple indexing. It scans packet timestamps on open without decoding pixels. It requires evenly spaced PTS in the container's time base, uses only the first video stream and ignores rotation. Keep a reader per worker. The script checks every output image against sequential decoding; **the validation pass intentionally reads the whole clip**.
+
+```python
+from pathlib import Path
+from examples.seek_video import make_clip, open_video
+
+path = Path("camera.mp4")  # choose a new output path
+make_clip(path)
+with open_video(path) as video:
+    log = td.Frame({"camera": video, "gyro": td.uniform(np.arange(1600), 200)})
+    gyro = log.select(["gyro"]).time[4.4:4.6]
+    assert video.data.decoded == 0
+    clip = log.time[4.4:4.6]
+    assert clip["camera"].shape[0] == 6
+```
+
+Select columns **before** slicing: `log.time[4.4:4.6]["gyro"]` would also decode video. The selected pixel array survives closing the file; the uncut reader does not. Each window seeks independently. For many short sequential windows a persistent sequential decoder can avoid repeated work.
+
+## Stream without joining everything
+
+```python
+for window in td.windows(log, 1, keys=["gyro"], partial=True):
+    print(window.t_start, window["gyro"].shape)
+```
+
+`windows(duration, stride=None, partial=False)` returns an iterator. By default the stride is the duration and short tails are dropped. Overlapping windows are useful for model inputs, not for reconstruction. Use `td.concat` only when the assembled result fits in memory.
+
+For a memory-mapped video, basic time slicing is a view. For external indexes implement the `FrameSource` protocol: `t_start_ticks`, `t_end_ticks` and `read_ticks(a_ticks, b_ticks, *, keys=None) -> Frame`. There is no implicit prefetch or dataset scheduler. Treat payloads as borrowed: editing a view in place can change its parent.
+
+### Run a local transform with context
+
+Given a 16 kHz waveform, this kernel averages 320 samples every 160 samples, without padding. The caller owns the numerical operation. `Framed` owns the global grid and the input context required to produce a particular output window.
+
+```python
+x = td.uniform(np.arange(64_000, dtype=np.float32), 16_000)
+spec = td.Framed(win=320, hop=160)
+
+def average(data):
+    return np.lib.stride_tricks.sliding_window_view(data, 320)[::160].mean(-1)
+
+a, b = td.ms(1003), td.ms(1997)
+part = x.transform(average, time=spec, output_ticks=(a, b))
+assert part == x.transform(average, time=spec).ticks[a:b]
+```
+
+Pass the original Series, not a slice that resets the hop. `spec.required_input(x.tindex, a, b)` returns absolute tick bounds. Chain local stages with `spec_a >> spec_b`. Kernels must implement the declared padding and cannot depend on global statistics or wrap around to the other end of the recording.
+
+## Measure your workload
+
+```bash
+uv run python -m benchmarks.multimodal
+uv run --with av python -m benchmarks.multimodal --mp4
+uv run python benchmarks/windows.py
+```
+
+In-memory timings include time indexing and view creation, not copying or processing every image. Reassembly includes output allocation. Compressed reads include seeking, decoding and conversion to RGB; opening is measured separately. On the supplied 8 s, 30 fps MP4, the same 200 ms request has different costs:
+
+| Start | Returned images | Decoder outputs | Median time |
+|---|---:|---:|---:|
+| 4.0 s | 6 | 6 | 453 µs |
+| 4.4 s | 6 | 18 | 501 µs |
+| 4.8 s | 6 | 30 | 836 µs |
+
+The file has one keyframe per second. The decoder must reconstruct intervening frames even when the application discards them. These are decoder **outputs**, not counts of packets or internal reference frames. On the same run the gyro-only projection took 18 µs and produced no decoder output.
+
+| In-memory workload | Median time |
+|---|---:|
+| One second of a 60 s robot log | 50 µs |
+| Hold IMU values onto 1,800 camera frames | 139 µs |
+| Two seconds of narrated video, audio and captions | 54 µs |
+| Assemble nine cuts of the narrated movie | 828 µs |
+| Inspect a 20 ms missing exposure in a 480 s log | 34 µs |
+
+These are medians of seven warm batches on an Intel Core Ultra 7 165U, Python 3.12.13, NumPy 2.5.0 and PyAV 19.1.0. The synthetic MP4 is only 160×96, MPEG-4 Part 2. Measure your own resolution, codec, keyframe spacing and storage before budgeting for a live system.
+
+[Source and installation](https://github.com/flyingleafe/tdseries) · [API contract](https://github.com/flyingleafe/tdseries/blob/master/DESIGN.md) · [Report an issue](https://github.com/flyingleafe/tdseries/issues)

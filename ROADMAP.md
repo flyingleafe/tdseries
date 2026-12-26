@@ -52,11 +52,10 @@ efficiency.
 
 ## Lazy leaf sources beyond memmap
 
-v1 defines the minimal array protocol (`shape`, `dtype`, `ndim`,
-`__getitem__` -> ndarray); `np.ndarray` views and `np.memmap` already
-qualify. Planned adapters: video decoders (PyAV / decord) for the
-video-editor case, chunked columnar stores (parquet/zarr) for finance and
-observability.
+`Sliceable` covers NumPy views, memory maps and application-defined readers.
+`examples/seek_video.py` demonstrates a constant-rate PyAV reader. General
+container handling, decoder caches and adapters for chunked stores stay
+outside the core. Use `FrameSource` for readers that also own the indexes.
 
 ## Stateful streaming
 

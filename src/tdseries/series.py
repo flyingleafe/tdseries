@@ -494,6 +494,41 @@ def uniform(
     return Series(data, dims, {"time": idx})
 
 
+def video(
+    data: Any,
+    sr: SampleRate | None = None,
+    *,
+    timestamps: Any = None,
+    t_start: TimeLike | None = None,
+    t_end: TimeLike | None = None,
+    dims: tuple[str | None, ...] | None = None,
+) -> Series:
+    """Index decoded frames or a sliceable reader without touching pixels.
+
+    Supply a constant frame rate (e.g. ``(30000, 1001)``), or presentation
+    timestamps for irregular captures. Constant-rate cells overlap cuts;
+    timestamped frames are point events, selected by capture time. Use
+    ``spans`` for explicit display intervals. The default layout is THW or
+    THWC; pass ``dims`` for other layouts or differently sized cameras.
+
+    For timestamped frames ``t_end`` declares the recording end, not the
+    last capture. For a regular grid the frame count determines the end.
+    """
+    if (sr is None) == (timestamps is None):
+        raise ValueError("provide exactly one of sr or timestamps")
+    if dims is None:
+        if data.ndim not in (3, 4):
+            raise DimensionError("video expects THW or THWC; specify dims for other layouts")
+        dims = ("time", "height", "width")
+        if data.ndim == 4:
+            dims += ("channel",)
+    if sr is None:
+        return events(timestamps, data, dims=dims, t_start=t_start, t_end=t_end)
+    if t_end is not None:
+        raise ValueError("t_end is only used with timestamps; sr and frame count set the end")
+    return uniform(data, sr, dims=dims, t_start=0 if t_start is None else t_start)
+
+
 def events(
     timestamps: Any,
     values: Any = None,
