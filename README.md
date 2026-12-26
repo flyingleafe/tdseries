@@ -1,5 +1,7 @@
 # tdseries
 
+[Try the interactive demo and guide](https://flyingleafe.github.io/tdseries/) · [Examples](#four-recordings-to-explore) · [Benchmarks](#performance)
+
 **Cut video, audio, sensor readings and annotations on one timeline.** Keep each
 track at its native rate. Ask for the two seconds around a robot's turn, or
 cut a spoken phrase out of a video without converting seconds to array offsets.
@@ -44,7 +46,7 @@ assert recording.time[:1.013].concat(recording.time[1.013:]) == recording
 
 ![Two seconds selected from a narrated video, with the matching waveform and clipped transcript](https://raw.githubusercontent.com/flyingleafe/tdseries/v0.3.1/docs/preview.png)
 
-[Build the interactive guide](#development) · [Guide source](https://github.com/flyingleafe/tdseries/blob/master/docs/index.qmd) · [API contract](https://github.com/flyingleafe/tdseries/blob/master/DESIGN.md) · [Benchmarks](#performance)
+[Play the narrated example](https://flyingleafe.github.io/tdseries/#cut-a-narrated-movie) · [Build the guide locally](#development)
 
 ## Four recordings to explore
 

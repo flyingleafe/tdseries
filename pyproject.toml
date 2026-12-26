@@ -14,7 +14,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/flyingleafe/tdseries"
-Documentation = "https://github.com/flyingleafe/tdseries#readme"
+Documentation = "https://flyingleafe.github.io/tdseries/"
 Issues = "https://github.com/flyingleafe/tdseries/issues"
 
 [project.optional-dependencies]
