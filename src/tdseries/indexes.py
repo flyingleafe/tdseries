@@ -40,16 +40,19 @@ The invariant every ``TimeIndex`` upholds (property-tested):
 from __future__ import annotations
 
 import math
-import secrets
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from fractions import Fraction
+from operator import index as exact_int
+from typing import Any, Self, TypeVar
 
 import numpy as np
 
 from ._ticks import (
     TICKS_PER_SECOND,
-    secs_array_to_ticks,
+    Tick,
+    TimeLike,
+    array_to_ticks,
     ticks_array_to_secs,
     ticks_to_secs,
     to_ticks,
@@ -199,6 +202,36 @@ def _sel_length(sel: PosSel, n: int) -> int:
 # =========================================================================
 
 
+_T = TypeVar("_T")
+
+
+def _new(cls: type[_T], fields: dict[str, Any]) -> _T:
+    """Build a frozen index from already-valid fields, skipping
+    ``__post_init__`` and its O(n) copy + validation."""
+    obj = object.__new__(cls)
+    obj.__dict__.update(fields)
+    return obj
+
+
+def _freeze(arr: np.ndarray) -> np.ndarray:
+    arr.setflags(write=False)
+    return arr
+
+
+def _owned(values: Any) -> np.ndarray:
+    """A private read-only int64 copy, detached from the caller's array."""
+    return _freeze(np.array(values, dtype=np.int64))
+
+
+def _compact(pos: np.ndarray) -> slice | np.ndarray:
+    """Ascending positions as a ``slice`` when they are contiguous, so the
+    data axis can be viewed instead of gathered."""
+    if pos.size == 0:
+        return slice(0, 0)
+    lo, hi = int(pos[0]), int(pos[-1]) + 1
+    return slice(lo, hi) if hi - lo == pos.size else pos
+
+
 class TimeIndex(ABC):
     """Index of the time dimension.  Domain = absolute int64 ticks.
 
@@ -211,8 +244,8 @@ class TimeIndex(ABC):
 
     # ---- shared domain accessors -----------------------------------------
     @property
-    def t_end_ticks(self) -> int:
-        return self.t_start_ticks + self.dur_ticks
+    def t_end_ticks(self) -> Tick:
+        return Tick(self.t_start_ticks + self.dur_ticks)
 
     @property
     def t_start(self) -> float:
@@ -238,20 +271,36 @@ class TimeIndex(ABC):
         seconds: sample left-edges for a grid, event times for stamps,
         ``[start, end)`` edge pairs for spans."""
 
-    def _check_window(self, a: int, b: int) -> tuple[int, int]:
-        t0, t1 = self.t_start_ticks, self.t_end_ticks
-        if a < t0 or b > t1 or a > b:
-            raise DomainError(f"slice({a}, {b}) outside [{t0}, {t1}] (ticks)")
-        return max(a, t0), min(b, t1)
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # NumPy pickles do not preserve the read-only flag.
+        for name, value in state.items():
+            if isinstance(value, np.ndarray):
+                _freeze(value)
+            object.__setattr__(self, name, value)
+
+    def _relative_window(self, a_ticks: int, b_ticks: int) -> tuple[int, int]:
+        """Validate absolute ``[a, b)`` and return it relative to
+        ``t_start_ticks``, as plain Python ints."""
+        t0 = int(self.t_start_ticks)
+        ra, rb = exact_int(a_ticks) - t0, exact_int(b_ticks) - t0
+        if not 0 <= ra <= rb <= self.dur_ticks:
+            raise DomainError(
+                f"slice({a_ticks}, {b_ticks}) outside [{t0}, {t0 + self.dur_ticks}] (ticks)"
+            )
+        return ra, rb
 
     @abstractmethod
     def slice(self, a_ticks: int, b_ticks: int) -> tuple[TimeIndex, PosSel]:
         """Restrict to absolute ``[a, b)`` ticks.  Returns the new index and
         the positional selection to apply to the data axis."""
 
-    @abstractmethod
-    def shift(self, dt_ticks: int) -> TimeIndex:
-        """Move the whole timeline by ``dt`` ticks.  O(1)."""
+    def shift(self, dt_ticks: int) -> Self:
+        """Move the whole timeline by ``dt`` ticks.  O(1): the immutable
+        content is shared, only the anchor changes."""
+        dt = exact_int(dt_ticks)
+        if dt == 0:
+            return self
+        return _new(type(self), {**vars(self), "t_start_ticks": Tick(self.t_start_ticks + dt)})
 
     @abstractmethod
     def concat(self, other: TimeIndex) -> tuple[TimeIndex, PosSel, PosSel]:
@@ -265,6 +314,18 @@ class TimeIndex(ABC):
 
 # ---- uniform sample grid -------------------------------------------------
 
+# Upper bound on the accepted seam misfit, in samples, however many
+# tick-rounded grids have been glued together.
+_MAX_SEAM_MISFIT = Fraction(1, 10)
+
+
+def _exact_phase(phase: float, denom: int) -> Fraction:
+    """The rational a float ``phase`` stands for.  Phases produced by cutting
+    at ticks are multiples of ``1/denom``, so a float that is the rounding of
+    such a multiple means that multiple; any other float means itself."""
+    p = round(phase * denom)
+    return Fraction(p, denom) if p / denom == phase else Fraction(phase)
+
 
 @dataclass(frozen=True)
 class GridIndex(TimeIndex):
@@ -275,10 +336,10 @@ class GridIndex(TimeIndex):
     ``(t_start_ticks, phase, rate)``.  The rate is an *exact* reduced fraction
     ``sr_num / sr_den`` samples per second (both parts ``> 0``), so
     framed-transform rates such as ``44100 / 256`` stay exact and every
-    cut-time -> sample-index map is exact integer ``divmod`` arithmetic --
-    there is no float-rate epsilon fallback.  ``phase`` in [-1, 0] is the
-    offset of sample 0's left edge from ``t_start`` in sample units -- bounded
-    by one sample, so a float64 holds it to ~1e-21 s.
+    cut-time -> sample-index map is exact rational arithmetic -- there is no
+    float-rate epsilon fallback.  ``phase`` in [-1, 0] is the offset of sample
+    0's left edge from ``t_start`` in sample units; ``exact_phase`` is the
+    rational behind that float, and is what slicing and gluing compute with.
     """
 
     sr_num: int
@@ -287,6 +348,10 @@ class GridIndex(TimeIndex):
     t_start_ticks: int = 0
     dur_ticks: int = 0
     phase: float = 0.0
+    exact_phase: Fraction = field(init=False, repr=False, compare=False)
+    # Half-ticks by which the rounded ``dur_ticks`` may miss the sample grid:
+    # one for a fresh grid, summed when grids with a misfit are glued.
+    _slack: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         num, den = int(self.sr_num), int(self.sr_den)
@@ -295,10 +360,19 @@ class GridIndex(TimeIndex):
         g = math.gcd(num, den)
         object.__setattr__(self, "sr_num", num // g)
         object.__setattr__(self, "sr_den", den // g)
-        if self.phase < -1.0 or self.phase > 0.0:
+        object.__setattr__(self, "size", int(self.size))
+        if not -1.0 <= self.phase <= 0.0:
             raise ValueError(f"phase ({self.phase}) must be in [-1, 0]")
+        if self.size < 0:
+            raise ValueError(f"size ({self.size}) < 0")
         if self.dur_ticks < 0:
             raise ValueError(f"dur_ticks ({self.dur_ticks}) < 0")
+        object.__setattr__(self, "t_start_ticks", Tick(self.t_start_ticks))
+        object.__setattr__(self, "dur_ticks", int(self.dur_ticks))
+        object.__setattr__(
+            self, "exact_phase", _exact_phase(float(self.phase), TICKS_PER_SECOND * self.sr_den)
+        )
+        object.__setattr__(self, "_slack", 1)
 
     @classmethod
     def create(
@@ -306,23 +380,33 @@ class GridIndex(TimeIndex):
         sr: SampleRate,
         size: int,
         *,
-        t_start: float | int = 0.0,
-        phase: float = 0.0,
+        t_start: TimeLike = 0.0,
+        phase: float | Fraction = 0.0,
         dur: int | None = None,
     ) -> GridIndex:
-        """Grid whose declared domain matches the sample grid exactly
-        (unless ``dur`` ticks are given explicitly).  ``sr`` is coerced to an
-        exact ``(sr_num, sr_den)`` fraction by :func:`normalize_rate`."""
+        """Grid whose declared domain matches the sample grid to the nearest
+        tick (unless ``dur`` ticks are given explicitly).  ``t_start`` is in
+        seconds unless wrapped by an explicit unit; ``sr`` is coerced to an
+        exact ``(sr_num, sr_den)`` fraction by :func:`normalize_rate`.  Pass
+        ``phase`` as a ``Fraction`` to keep it exact."""
         num, den = normalize_rate(sr)
         t0 = to_ticks(t_start)
         if dur is None:
             # dur = round(size * TICKS_PER_SECOND * sr_den / sr_num), exact
             # integer arithmetic with round-half-away-from-zero (all > 0).
-            q, r = divmod(size * TICKS_PER_SECOND * den, num)
+            q, r = divmod(int(size) * TICKS_PER_SECOND * den, num)
             dur = q + (1 if 2 * r >= num else 0)
-        return cls(
-            sr_num=num, size=int(size), sr_den=den, t_start_ticks=t0, dur_ticks=dur, phase=phase
+        idx = cls(
+            sr_num=num,
+            size=size,
+            sr_den=den,
+            t_start_ticks=t0,
+            dur_ticks=dur,
+            phase=float(phase),
         )
+        if isinstance(phase, Fraction):
+            object.__setattr__(idx, "exact_phase", phase)
+        return idx
 
     @property
     def sr(self) -> float:
@@ -339,8 +423,10 @@ class GridIndex(TimeIndex):
         return self.size
 
     @property
-    def t_first_edge_ticks(self) -> int:
-        return self.t_start_ticks + round(self.phase * TICKS_PER_SECOND * self.sr_den / self.sr_num)
+    def t_first_edge_ticks(self) -> Tick:
+        """Left edge of sample 0, nearest tick (halves round up)."""
+        rel = self.exact_phase * TICKS_PER_SECOND / self.rate
+        return Tick(self.t_start_ticks + math.floor(rel + Fraction(1, 2)))
 
     @property
     def t_first_edge(self) -> float:
@@ -357,112 +443,96 @@ class GridIndex(TimeIndex):
         return self.t_first_edge + np.arange(self.size) / self.sr
 
     def sample_times_ticks(self) -> np.ndarray:
-        """Absolute left-edge time of each sample, int64 ticks (nearest)."""
-        edges_s = self.t_first_edge + np.arange(self.size) / self.sr
-        return np.rint(edges_s * TICKS_PER_SECOND).astype(np.int64)
+        """Absolute left-edge time of each sample, int64 ticks (nearest,
+        halves round up).  Exact at any anchor magnitude, so a sample keeps
+        its tick when the grid is sliced."""
+        step = TICKS_PER_SECOND / self.rate
+        first = self.exact_phase * step
+        # edge k = (first + k * step) ticks, over the common denominator m.
+        # Splitting off whole ticks keeps the remainders below m.
+        m = math.lcm(step.denominator, first.denominator)
+        step_q, step_r = divmod(step.numerator * (m // step.denominator), m)
+        first_q, first_r = divmod(first.numerator * (m // first.denominator), m)
+        k = np.arange(self.size, dtype=np.int64)
+        if 2 * m * (self.size + 2) >= 2**63:
+            k = k.astype(object)  # exact Python ints; only for extreme rates / phases
+        nearest = (2 * (k * step_r + first_r) + m) // (2 * m)
+        return (k * step_q + nearest + (int(self.t_start_ticks) + first_q)).astype(np.int64)
 
-    def time_to_position(self, t: float | int) -> int:
-        """Position of the sample cell containing time ``t``."""
-        delta = to_ticks(t) - self.t_first_edge_ticks
-        # floor(delta * sr / tps) = floor(delta * sr_num / (tps * sr_den));
-        # integer floor division is exact for a positive denominator.
-        return (delta * self.sr_num) // (TICKS_PER_SECOND * self.sr_den)
+    def time_to_position(self, t: TimeLike) -> int:
+        """Position of the sample cell containing time ``t`` (seconds unless
+        wrapped by an explicit unit)."""
+        return math.floor(self._position(to_ticks(t) - int(self.t_start_ticks)))
 
-    # ---- internal: cut-time -> sample-index map (exact for every rate) ----
-    def _cut_to_positions(self, ra: int, rb: int) -> tuple[int, int]:
-        # k = ra * sr_num / (tps * sr_den) - phase.  With denom = tps * sr_den
-        # this is the integer-sr path with ``tps`` replaced by ``denom`` and
-        # the sample rate by ``sr_num`` -- exact ``divmod`` throughout.
-        denom = TICKS_PER_SECOND * self.sr_den
-        num = self.sr_num
-        pticks = round(-self.phase * denom)  # in [0, denom], since phase <= 0
-        # left (floor): k = floor(ra*num/denom - phase)
-        qa, ra_rem = divmod(ra * num, denom)
-        ka = qa + (1 if ra_rem + pticks >= denom else 0)
-        # right (ceil): k = ceil(rb*num/denom - phase)
-        qb, rb_rem = divmod(rb * num, denom)
-        if rb_rem + pticks == 0:
-            kb = qb
-        elif rb_rem + pticks <= denom:
-            kb = qb + 1
-        else:
-            kb = qb + 2
-        ka = max(0, ka)
-        kb = min(self.size, kb)
-        if kb < ka:
-            kb = ka
-        return ka, kb
+    def _position(self, rel_ticks: int) -> Fraction:
+        """Exact, fractional sample position of a time relative to
+        ``t_start_ticks``."""
+        return Fraction(rel_ticks * self.sr_num, TICKS_PER_SECOND * self.sr_den) - self.exact_phase
 
     def slice(self, a_ticks: int, b_ticks: int) -> tuple[GridIndex, PosSel]:
-        a, b = self._check_window(a_ticks, b_ticks)
-        ra = a - self.t_start_ticks
-        rb = b - self.t_start_ticks
-        ka, kb = self._cut_to_positions(ra, rb)
-        # New phase: offset of the new sample 0's left edge from the new
-        # t_start, in sample units; consistent with the stored ka.  The
-        # fractional part is derived exactly via divmod so only a bounded
-        # remainder / denominator becomes float (tiny-error, like before).
-        denom = TICKS_PER_SECOND * self.sr_den
-        q, rem = divmod(ra * self.sr_num, denom)
-        new_phase = self.phase + (ka - q) - rem / denom
-        if new_phase > 0.0:
-            new_phase -= 1.0
-        elif new_phase < -1.0:
-            new_phase += 1.0
-        idx = GridIndex(
-            sr_num=self.sr_num,
-            size=kb - ka,
-            sr_den=self.sr_den,
-            t_start_ticks=a,
-            dur_ticks=rb - ra,
-            phase=new_phase,
-        )
-        return idx, slice(ka, kb)
-
-    def shift(self, dt_ticks: int) -> GridIndex:
-        if dt_ticks == 0:
-            return self
-        return replace(self, t_start_ticks=self.t_start_ticks + dt_ticks)
+        ra, rb = self._relative_window(a_ticks, b_ticks)
+        pos_a = self._position(ra)
+        ka = math.floor(pos_a)
+        # The declared domain may extend past the last sample.
+        start = min(ka, self.size)
+        stop = min(math.ceil(self._position(rb)), self.size)
+        phase = ka - pos_a  # in (-1, 0]
+        fields = {
+            **vars(self),
+            "size": stop - start,
+            "t_start_ticks": Tick(self.t_start_ticks + ra),
+            "dur_ticks": rb - ra,
+            "phase": float(phase),
+            "exact_phase": phase,
+        }
+        return _new(type(self), fields), slice(start, stop)
 
     def concat(self, other: TimeIndex) -> tuple[GridIndex, PosSel, PosSel]:
         if not isinstance(other, GridIndex):
             raise IncompatibleError(f"cannot concat GridIndex with {type(other).__name__}")
         if (self.sr_num, self.sr_den) != (other.sr_num, other.sr_den):
             raise IncompatibleError(f"sample rates differ: {self.sr} vs {other.sr}")
-        # Grid offset in sample-index space: ``other`` is glued so its
-        # t_start lands at self's t_end.
-        denom = TICKS_PER_SECOND * self.sr_den
-        sdur = self.dur_ticks
-        q, r = divmod(sdur * self.sr_num, denom)
-        k_offset = q + r / denom + other.phase - self.phase
-
-        k_int = round(k_offset)
-        if abs(k_offset - k_int) > 0.1:
-            raise IncompatibleError(
-                f"incompatible sample grids: phase offset {k_offset} samples "
-                f"(must be integer; nearest is {k_int})"
-            )
-        if k_int == self.size:
-            right_sel: PosSel = None
-            right_n = other.size
-        elif k_int == self.size - 1:
-            # The seam sample exists on both sides — de-duplicate.
-            right_sel = slice(1, None)
-            right_n = other.size - 1
+        grid = self
+        slack = max(self._slack, other._slack)
+        right_sel: PosSel = None
+        right_n = other.size
+        if other.size == 0:
+            pass  # no samples to line up; only the domain grows
+        elif self.size == 0 and self.dur_ticks == 0:
+            grid = other
         else:
-            raise IncompatibleError(
-                f"incompatible sample grids: integer offset {k_int} "
-                f"(expected {self.size} or {self.size - 1})"
-            )
-        idx = GridIndex(
-            sr_num=self.sr_num,
-            size=self.size + right_n,
-            sr_den=self.sr_den,
-            t_start_ticks=self.t_start_ticks,
-            dur_ticks=self.dur_ticks + other.dur_ticks,
-            phase=self.phase,
-        )
-        return idx, None, right_sel
+            # Index, on self's grid, of other's sample 0 once other's t_start
+            # lands at self's t_end.  Cuts of one grid meet at an exact
+            # integer; independently built grids miss it by the rounding of
+            # their durations to whole ticks, and by nothing more.
+            offset = self._position(self.dur_ticks) + other.exact_phase
+            k = round(offset)
+            misfit = abs(offset - k)
+            if misfit:
+                slack = self._slack + other._slack
+                half_tick = Fraction(self.sr_num, 2 * TICKS_PER_SECOND * self.sr_den)
+                if misfit > min(slack * half_tick, _MAX_SEAM_MISFIT):
+                    raise IncompatibleError(
+                        f"incompatible sample grids: seam falls {float(misfit):.3g} samples "
+                        "off the grid, more than tick rounding explains"
+                    )
+            if self.size and k == self.size - 1:
+                # The seam sample exists on both sides — de-duplicate.
+                right_sel = slice(1, None)
+                right_n -= 1
+            elif k != self.size:
+                raise IncompatibleError(
+                    f"incompatible sample grids: integer offset {k} "
+                    f"(expected {self.size} or {self.size - 1})"
+                )
+        fields = {
+            **vars(grid),
+            "size": self.size + right_n,
+            "t_start_ticks": self.t_start_ticks,
+            "dur_ticks": self.dur_ticks + other.dur_ticks,
+            "_slack": slack,
+        }
+        return _new(type(self), fields), None, right_sel
 
     def equal(self, other: TimeIndex) -> bool:
         if not isinstance(other, GridIndex):
@@ -473,7 +543,7 @@ class GridIndex(TimeIndex):
             and self.sr_num == other.sr_num
             and self.sr_den == other.sr_den
             and self.size == other.size
-            and abs(self.phase - other.phase) <= 1e-12
+            and self.exact_phase == other.exact_phase
         )
 
 
@@ -482,15 +552,27 @@ class GridIndex(TimeIndex):
 
 @dataclass(frozen=True)
 class StampIndex(TimeIndex):
-    """Sorted point-event timestamps, stored relative to ``t_start_ticks``."""
+    """Sorted point-event timestamps, stored relative to ``t_start_ticks``
+    in a read-only array."""
 
     stamps: np.ndarray = field(repr=False, default_factory=lambda: np.empty(0, np.int64))
     t_start_ticks: int = 0
     dur_ticks: int = 0
 
     def __post_init__(self) -> None:
-        ts = np.asarray(self.stamps, dtype=np.int64)
-        object.__setattr__(self, "stamps", ts)
+        object.__setattr__(self, "stamps", _owned(self.stamps))
+        object.__setattr__(self, "t_start_ticks", Tick(self.t_start_ticks))
+        object.__setattr__(self, "dur_ticks", int(self.dur_ticks))
+        self._validate()
+
+    @classmethod
+    def _from_owned(cls, stamps: np.ndarray, start: int, dur: int) -> StampIndex:
+        """Take ownership of a validated relative stamp array."""
+        fields = {"stamps": _freeze(stamps), "t_start_ticks": Tick(start), "dur_ticks": dur}
+        return _new(cls, fields)
+
+    def _validate(self) -> None:
+        ts = self.stamps
         if ts.ndim != 1:
             raise ValueError("stamps must be 1-D")
         if self.dur_ticks < 0:
@@ -502,30 +584,32 @@ class StampIndex(TimeIndex):
                 raise ValueError(
                     f"events outside domain (relative {ts[-1]} >= dur {self.dur_ticks})"
                 )
-            if not np.all(np.diff(ts) >= 0):
+            if np.any(ts[1:] < ts[:-1]):
                 raise ValueError("stamps must be sorted ascending")
 
     @classmethod
     def from_stamps(
         cls,
-        timestamps: np.ndarray,
+        timestamps: Any,
         *,
-        t_start: float | int | None = None,
-        t_end: float | int | None = None,
+        t_start: TimeLike | None = None,
+        t_end: TimeLike | None = None,
     ) -> StampIndex:
-        """Build from *absolute* timestamps (float seconds or int ticks);
-        domain inferred from the first/last event when not given."""
-        ts = np.asarray(timestamps)
-        ts_ticks = (
-            secs_array_to_ticks(ts) if np.issubdtype(ts.dtype, np.floating) else ts.astype(np.int64)
-        )
+        """Build from *absolute* timestamps (seconds unless wrapped by an
+        explicit unit); domain inferred from the first/last event when not
+        given."""
+        ts_ticks = array_to_ticks(timestamps)
+        if ts_ticks.ndim != 1:
+            raise ValueError("stamps must be 1-D")
         t0 = (int(ts_ticks[0]) if ts_ticks.size else 0) if t_start is None else to_ticks(t_start)
-        rel = ts_ticks - t0
+        rel = ts_ticks - int(t0)
         if t_end is None:
             dur = int(rel[-1]) + 1 if rel.size else 0
         else:
-            dur = to_ticks(t_end) - t0
-        return cls(stamps=rel, t_start_ticks=t0, dur_ticks=dur)
+            dur = int(to_ticks(t_end) - t0)
+        idx = cls._from_owned(rel, t0, dur)
+        idx._validate()
+        return idx
 
     @property
     def n(self) -> int:
@@ -546,28 +630,17 @@ class StampIndex(TimeIndex):
         return self.abs_stamps
 
     def slice(self, a_ticks: int, b_ticks: int) -> tuple[StampIndex, PosSel]:
-        a, b = self._check_window(a_ticks, b_ticks)
-        ra = a - self.t_start_ticks
-        rb = b - self.t_start_ticks
-        lo = int(np.searchsorted(self.stamps, ra, side="left"))
-        hi = int(np.searchsorted(self.stamps, rb, side="left"))  # half-open right
-        idx = StampIndex(stamps=self.stamps[lo:hi] - ra, t_start_ticks=a, dur_ticks=rb - ra)
+        ra, rb = self._relative_window(a_ticks, b_ticks)
+        lo, hi = np.searchsorted(self.stamps, [ra, rb], side="left").tolist()  # half-open right
+        stamps = self.stamps[lo:hi]
+        idx = self._from_owned(stamps - ra if ra else stamps, self.t_start_ticks + ra, rb - ra)
         return idx, slice(lo, hi)
-
-    def shift(self, dt_ticks: int) -> StampIndex:
-        if dt_ticks == 0:
-            return self
-        return replace(self, t_start_ticks=self.t_start_ticks + dt_ticks)
 
     def concat(self, other: TimeIndex) -> tuple[StampIndex, PosSel, PosSel]:
         if not isinstance(other, StampIndex):
             raise IncompatibleError(f"cannot concat StampIndex with {type(other).__name__}")
-        new_stamps = np.concatenate([self.stamps, other.stamps + self.dur_ticks])
-        idx = StampIndex(
-            stamps=new_stamps,
-            t_start_ticks=self.t_start_ticks,
-            dur_ticks=self.dur_ticks + other.dur_ticks,
-        )
+        stamps = np.concatenate([self.stamps, other.stamps + self.dur_ticks])
+        idx = self._from_owned(stamps, self.t_start_ticks, self.dur_ticks + other.dur_ticks)
         return idx, None, None
 
     def equal(self, other: TimeIndex) -> bool:
@@ -584,14 +657,15 @@ class StampIndex(TimeIndex):
 
 
 def _new_ids(count: int) -> np.ndarray:
-    """``count`` random 62-bit positive int64 identity tags."""
-    return np.array([secrets.randbits(62) for _ in range(count)], dtype=np.int64)
+    """``count`` random 62-bit non-negative int64 identity tags, from a
+    generator freshly seeded with OS entropy."""
+    return np.random.default_rng().integers(1 << 62, size=count, dtype=np.int64)
 
 
 @dataclass(frozen=True)
 class SpanIndex(TimeIndex):
     """Sorted half-open intervals ``[start, end)`` relative to
-    ``t_start_ticks``; may overlap arbitrarily.
+    ``t_start_ticks``, in read-only arrays; may overlap arbitrarily.
 
     Each span carries an identity tag: a cut through a span emits two rows
     sharing the tag, and concat at a matching seam re-merges them — the
@@ -604,62 +678,79 @@ class SpanIndex(TimeIndex):
     ids: np.ndarray = field(repr=False)
     t_start_ticks: int = 0
     dur_ticks: int = 0
+    # Running maximum of ``ends``: non-decreasing even when spans overlap, so
+    # the first span reaching past a cut can be found by binary search.
+    _max_ends: np.ndarray = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        s = np.asarray(self.starts, dtype=np.int64)
-        e = np.asarray(self.ends, dtype=np.int64)
+        s, e, ids = _owned(self.starts), _owned(self.ends), _owned(self.ids)
+        self._validate(s, e, ids, self.dur_ticks)
+        fields = self._fields(s, e, ids, self.t_start_ticks, int(self.dur_ticks))
+        for name, value in fields.items():
+            object.__setattr__(self, name, value)
+
+    @classmethod
+    def _from_owned(
+        cls, starts: np.ndarray, ends: np.ndarray, ids: np.ndarray, start: int, dur: int
+    ) -> SpanIndex:
+        """Take ownership of validated relative span arrays."""
+        return _new(cls, cls._fields(starts, ends, ids, start, dur))
+
+    @staticmethod
+    def _fields(
+        starts: np.ndarray, ends: np.ndarray, ids: np.ndarray, t_start_ticks: int, dur_ticks: int
+    ) -> dict[str, Any]:
+        return {
+            "starts": _freeze(starts),
+            "ends": _freeze(ends),
+            "ids": _freeze(ids),
+            "t_start_ticks": Tick(t_start_ticks),
+            "dur_ticks": dur_ticks,
+            "_max_ends": _freeze(np.maximum.accumulate(ends)),
+        }
+
+    @staticmethod
+    def _validate(s: np.ndarray, e: np.ndarray, ids: np.ndarray, dur_ticks: int) -> None:
         if s.shape != e.shape or s.ndim != 1:
             raise ValueError("starts and ends must be 1-D and same shape")
-        if s.size and not np.all(e > s):
+        if np.any(e <= s):
             raise ValueError("each span must have end > start")
-        if s.size and not np.all(np.diff(s) >= 0):
+        if np.any(s[1:] < s[:-1]):
             raise ValueError("spans must be sorted by start")
-        object.__setattr__(self, "starts", s)
-        object.__setattr__(self, "ends", e)
-        ids = np.asarray(self.ids, dtype=np.int64)
-        if ids.shape != (s.shape[0],):
+        if ids.shape != s.shape:
             raise ValueError("ids must be 1-D with length M")
-        object.__setattr__(self, "ids", ids)
-        if self.dur_ticks < 0:
-            raise ValueError(f"dur_ticks ({self.dur_ticks}) < 0")
+        if dur_ticks < 0:
+            raise ValueError(f"dur_ticks ({dur_ticks}) < 0")
         if s.size:
             if s[0] < 0:
                 raise ValueError("span starts before t_start (relative < 0)")
-            if e.max() > self.dur_ticks:
-                raise ValueError(
-                    f"span ends after t_end (relative {e.max()} > dur {self.dur_ticks})"
-                )
+            if e.max() > dur_ticks:
+                raise ValueError(f"span ends after t_end (relative {e.max()} > dur {dur_ticks})")
 
     @classmethod
     def from_spans(
         cls,
-        starts: np.ndarray,
-        ends: np.ndarray,
+        starts: Any,
+        ends: Any,
         ids: np.ndarray | None = None,
         *,
-        t_start: float | int | None = None,
-        t_end: float | int | None = None,
+        t_start: TimeLike | None = None,
+        t_end: TimeLike | None = None,
     ) -> SpanIndex:
-        """Build from *absolute* bounds (float seconds or int ticks).
-        Fresh identity tags are generated when ``ids`` is not given."""
-        s = np.asarray(starts)
-        e = np.asarray(ends)
-        s_ticks = (
-            secs_array_to_ticks(s) if np.issubdtype(s.dtype, np.floating) else s.astype(np.int64)
-        )
-        e_ticks = (
-            secs_array_to_ticks(e) if np.issubdtype(e.dtype, np.floating) else e.astype(np.int64)
-        )
+        """Build from *absolute* bounds (seconds unless wrapped by an explicit
+        unit).  Fresh identity tags are generated when ``ids`` is not given."""
+        s_ticks = array_to_ticks(starts)
+        e_ticks = array_to_ticks(ends)
         t0 = (int(s_ticks.min()) if s_ticks.size else 0) if t_start is None else to_ticks(t_start)
-        rel_s = s_ticks - t0
-        rel_e = e_ticks - t0
+        rel_s = np.asarray(s_ticks - int(t0))
+        rel_e = np.asarray(e_ticks - int(t0))
         if t_end is None:
             dur = int(rel_e.max()) if rel_e.size else 0
         else:
-            dur = to_ticks(t_end) - t0
-        if ids is None:
-            ids = _new_ids(rel_s.shape[0])
-        return cls(starts=rel_s, ends=rel_e, ids=ids, t_start_ticks=t0, dur_ticks=dur)
+            dur = int(to_ticks(t_end) - t0)
+        tags = _new_ids(rel_s.size) if ids is None else _owned(ids)
+        cls._validate(rel_s, rel_e, tags, dur)
+        return cls._from_owned(rel_s, rel_e, tags, t0, dur)
 
     @property
     def n(self) -> int:
@@ -689,58 +780,52 @@ class SpanIndex(TimeIndex):
         return np.column_stack([self.abs_starts, self.abs_ends])
 
     def slice(self, a_ticks: int, b_ticks: int) -> tuple[SpanIndex, PosSel]:
-        a, b = self._check_window(a_ticks, b_ticks)
-        ra = a - self.t_start_ticks
-        rb = b - self.t_start_ticks
-        s, e = self.starts, self.ends
-        keep = (e > ra) & (s < rb)
-        pos = np.where(keep)[0]
-        ns = np.clip(s[pos], ra, None) - ra
-        ne = np.clip(e[pos], None, rb) - ra
-        nonzero = ne > ns
-        pos = pos[nonzero]
-        idx = SpanIndex(
-            starts=ns[nonzero],
-            ends=ne[nonzero],
-            ids=self.ids[pos],
-            t_start_ticks=a,
-            dur_ticks=rb - ra,
+        ra, rb = self._relative_window(a_ticks, b_ticks)
+        # Every span before ``lo`` ends by ``ra``; every span from ``hi`` on
+        # starts at or after ``rb``.  Only those in between need a look.
+        lo = int(np.searchsorted(self._max_ends, ra, side="right"))
+        hi = int(np.searchsorted(self.starts, rb, side="left")) if rb > ra else lo
+        sel = _compact(lo + np.flatnonzero(self.ends[lo:hi] > ra))
+        fields = self._fields(
+            np.maximum(self.starts[sel], ra) - ra,
+            np.minimum(self.ends[sel], rb) - ra,
+            self.ids[sel],
+            self.t_start_ticks + ra,
+            rb - ra,
         )
-        return idx, pos
-
-    def shift(self, dt_ticks: int) -> SpanIndex:
-        if dt_ticks == 0:
-            return self
-        return replace(self, t_start_ticks=self.t_start_ticks + dt_ticks)
+        return _new(type(self), fields), sel
 
     def concat(self, other: TimeIndex) -> tuple[SpanIndex, PosSel, PosSel]:
         if not isinstance(other, SpanIndex):
             raise IncompatibleError(f"cannot concat SpanIndex with {type(other).__name__}")
         seam = self.dur_ticks
-        o_starts = other.starts + seam
-        o_ends = other.ends + seam
-
         # Merge pairs: same id ending at the seam (left) / starting at it (right).
-        left_at_seam = {int(self.ids[i]): i for i in np.where(self.ends == seam)[0]}
-        right_at_seam = {int(other.ids[j]): j for j in np.where(o_starts == seam)[0]}
-        merge_ids = set(left_at_seam) & set(right_at_seam)
+        left_at_seam = np.flatnonzero(self.ends == seam)
+        right_at_seam = np.flatnonzero(other.starts == 0)
+        _, li, ri = np.intersect1d(
+            self.ids[left_at_seam], other.ids[right_at_seam], return_indices=True
+        )
+        left_ends = self.ends
+        right_sel: slice | np.ndarray | None = None
+        if li.size:
+            merged = right_at_seam[ri]
+            left_ends = self.ends.copy()
+            left_ends[left_at_seam[li]] = other.ends[merged] + seam
+            right_keep = np.ones(other.n, dtype=bool)
+            right_keep[merged] = False
+            right_sel = _compact(np.flatnonzero(right_keep))
+        rows = slice(None) if right_sel is None else right_sel
 
-        new_left_ends = self.ends.copy()
-        right_keep = np.ones(other.n, dtype=bool)
-        for mid in merge_ids:
-            new_left_ends[left_at_seam[mid]] = o_ends[right_at_seam[mid]]
-            right_keep[right_at_seam[mid]] = False
-
-        idx = SpanIndex(
-            starts=np.concatenate([self.starts, o_starts[right_keep]]),
-            ends=np.concatenate([new_left_ends, o_ends[right_keep]]),
-            ids=np.concatenate([self.ids, other.ids[right_keep]]),
-            t_start_ticks=self.t_start_ticks,
-            dur_ticks=self.dur_ticks + other.dur_ticks,
+        fields = self._fields(
+            np.concatenate([self.starts, other.starts[rows] + seam]),
+            np.concatenate([left_ends, other.ends[rows] + seam]),
+            np.concatenate([self.ids, other.ids[rows]]),
+            self.t_start_ticks,
+            seam + other.dur_ticks,
         )
         # Left rows are kept as-is (only their index bounds changed); the
         # merged right rows are dropped.
-        return idx, None, right_keep
+        return _new(type(self), fields), None, right_sel
 
     def equal(self, other: TimeIndex) -> bool:
         if not isinstance(other, SpanIndex):

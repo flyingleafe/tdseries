@@ -3,8 +3,9 @@
 Ports the reference strategies from harmonic-noise-suppression's
 ``tests/utils/data/strategies.py`` to the ``tdseries`` ``Series``/``Frame`` API.
 Series are built through the public factory functions (``uniform``/
-``events``/``spans``) with exact int ticks, so slice/concat invariants can be
-checked exactly (``.equal()``, never ``allclose``).
+``events``/``spans``) with exact ticks passed through the ``ticks()`` wrapper
+(bare numbers are seconds), so slice/concat invariants can be checked exactly
+(``.equal()``, never ``allclose``).
 
 All time is int64 ticks at ``TICKS_PER_SECOND``.  Tick anchors are drawn both
 at small magnitudes and at Unix-epoch magnitude (~1.6e18 ticks, i.e. dates
@@ -17,7 +18,7 @@ from __future__ import annotations
 import numpy as np
 from hypothesis import strategies as st
 
-from tdseries._ticks import TICKS_PER_SECOND
+from tdseries._ticks import TICKS_PER_SECOND, ticks
 from tdseries.series import Series, events, spans, uniform
 
 # ---- tick anchors ---------------------------------------------------------
@@ -164,7 +165,7 @@ def uniform_series(draw, min_n: int = 1, max_n: int = 64) -> Series:
         ),
         dtype=np.float64,
     )
-    return uniform(data, sr=sr, t_start=t0)
+    return uniform(data, sr=sr, t_start=ticks(t0))
 
 
 @st.composite
@@ -177,7 +178,7 @@ def multi_mic_uniform_series(
     n_mic = draw(st.integers(min_value=min_mic, max_value=max_mic))
     t0 = draw(tick_anchors)
     data = draw(multi_dim_payload(n_mic, n))
-    return uniform(data, sr=sr, dims=("mic", "time"), t_start=t0)
+    return uniform(data, sr=sr, dims=("mic", "time"), t_start=ticks(t0))
 
 
 @st.composite
@@ -188,7 +189,7 @@ def event_series(draw, max_m: int = 32) -> Series:
     # A domain of D ticks holds at most D distinct stamps.
     m = draw(st.integers(min_value=0, max_value=min(max_m, dur_ticks)))
     stamps, values = draw(sorted_stamps_with_values(t0, dur_ticks, m))
-    return events(stamps, values, t_start=t0, t_end=t0 + dur_ticks)
+    return events(ticks(stamps), values, t_start=ticks(t0), t_end=ticks(t0 + dur_ticks))
 
 
 @st.composite
@@ -202,7 +203,13 @@ def multi_rotor_event_series(
     n_rotor = draw(st.integers(min_value=min_rotor, max_value=max_rotor))
     stamps, _ = draw(sorted_stamps_with_values(t0, dur_ticks, m))
     values = draw(multi_dim_payload(n_rotor, m))
-    return events(stamps, values, dims=("rotor", "time"), t_start=t0, t_end=t0 + dur_ticks)
+    return events(
+        ticks(stamps),
+        values,
+        dims=("rotor", "time"),
+        t_start=ticks(t0),
+        t_end=ticks(t0 + dur_ticks),
+    )
 
 
 @st.composite
@@ -213,7 +220,7 @@ def span_series(draw, max_m: int = 8) -> Series:
     dur_ticks = draw(st.integers(min_value=100, max_value=10_000_000_000))
     m = draw(st.integers(min_value=0, max_value=max_m))
     starts, ends = draw(span_bounds(t0, dur_ticks, m))
-    return spans(starts, ends, t_start=t0, t_end=t0 + dur_ticks)
+    return spans(ticks(starts), ticks(ends), t_start=ticks(t0), t_end=ticks(t0 + dur_ticks))
 
 
 @st.composite
@@ -233,7 +240,13 @@ def span_series_with_values(draw, max_m: int = 8) -> Series:
         ),
         dtype=np.float64,
     )
-    return spans(starts, ends, values, t_start=t0, t_end=t0 + dur_ticks)
+    return spans(
+        ticks(starts),
+        ticks(ends),
+        values,
+        t_start=ticks(t0),
+        t_end=ticks(t0 + dur_ticks),
+    )
 
 
 __all__ = [

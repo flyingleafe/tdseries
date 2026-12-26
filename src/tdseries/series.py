@@ -14,20 +14,19 @@ seconds accessors quantise once, at the boundary, via ``_ticks``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import operator
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from fractions import Fraction
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ._array import array_equal, take, to_numpy_f64
-from ._array import concat as concat_arrays
-from ._ticks import (
-    seconds_to_ticks_exact,
-    ticks_array_to_secs,
-    ticks_to_secs,
-    to_ticks,
-)
+from ._array import array_equal, take
+from ._display import render
+from ._ops import apply
+from ._ticks import Tick, TimeLike, to_ticks
 from .errors import DimensionError, IncompatibleError
 from .indexes import (
     DimIndex,
@@ -38,8 +37,11 @@ from .indexes import (
     SpanIndex,
     StampIndex,
     TimeIndex,
-    normalize_rate,
 )
+from .windows import Windowed
+
+if TYPE_CHECKING:
+    from .framing import Framed
 
 # A positional selection along one non-time axis (as accepted by ``.slice``):
 # ``int`` (drops the dim) | ``slice`` | int/bool array | list of ints.
@@ -49,6 +51,8 @@ PosSel = int | slice | list | np.ndarray
 def _dim_index_equal(a: DimIndex | TimeIndex, b: DimIndex | TimeIndex) -> bool:
     """Structural equality across the index union, narrowing each side to the
     same family before delegating to its own ``.equal``."""
+    if a is b:
+        return True
     if isinstance(a, TimeIndex):
         return isinstance(b, TimeIndex) and a.equal(b)
     return isinstance(b, DimIndex) and a.equal(b)
@@ -76,8 +80,8 @@ class _TimeSlicer:
         if key.step is not None:
             raise ValueError("slice step is not supported on .time")
         ti = self._s.tindex
-        a = ti.t_start_ticks if key.start is None else seconds_to_ticks_exact(key.start)
-        b = ti.t_end_ticks if key.stop is None else seconds_to_ticks_exact(key.stop)
+        a = ti.t_start_ticks if key.start is None else to_ticks(key.start)
+        b = ti.t_end_ticks if key.stop is None else to_ticks(key.stop)
         return self._s.slice_ticks(a, b)
 
 
@@ -144,7 +148,7 @@ class _LabelSlicer:
 
 
 @dataclass(frozen=True, eq=False)
-class Series:
+class Series(Windowed):
     """One array plus named, indexed dimensions.
 
     ``data`` may be a numpy array, a torch tensor, or ``None`` (an index-only
@@ -161,10 +165,7 @@ class Series:
 
     # ---- validation -----------------------------------------------------
     def __post_init__(self) -> None:
-        if self.indexes is None:
-            object.__setattr__(self, "indexes", {})
-        elif not isinstance(self.indexes, dict):
-            object.__setattr__(self, "indexes", dict(self.indexes))
+        object.__setattr__(self, "indexes", MappingProxyType(dict(self.indexes or {})))
         object.__setattr__(self, "dims", tuple(self.dims))
 
         dims = self.dims
@@ -203,6 +204,15 @@ class Series:
                     raise DimensionError(f"TimeIndex may only sit on 'time', not {name!r}")
                 if di.n != size:
                     raise DimensionError(f"index for {name!r} has n={di.n} != axis size {size}")
+
+    def __reduce__(self):
+        return Series, (self.data, self.dims, dict(self.indexes))
+
+    def __repr__(self) -> str:
+        return render(self)
+
+    def _repr_html_(self) -> str:
+        return render(self, html=True)
 
     # ---- shape / dims ---------------------------------------------------
     @property
@@ -256,7 +266,7 @@ class Series:
 
     @property
     def duration_ticks(self) -> int:
-        return self.tindex.dur_ticks
+        return Tick(self.tindex.dur_ticks)
 
     @property
     def timestamps(self) -> np.ndarray:
@@ -306,36 +316,30 @@ class Series:
             new_data = take(new_data, self._time_axis(), possel)
         return Series(new_data, self.dims, {**self.indexes, "time": new_index})
 
-    def shift(self, dt: float | int) -> Series:
-        """Move the whole timeline by ``dt`` (float seconds or int ticks).
-        O(1); atemporal series raise ``ValueError``."""
-        return Series(
-            self.data, self.dims, {**self.indexes, "time": self.tindex.shift(to_ticks(dt))}
-        )
+    def shift(self, dt: TimeLike) -> Series:
+        """Shift by seconds or an explicit unit without moving the payload."""
+        return self.shift_ticks(to_ticks(dt))
+
+    def shift_ticks(self, dt_ticks: int) -> Series:
+        if not isinstance(dt_ticks, (int, np.integer)):
+            raise TypeError("shift_ticks expects an integer tick offset")
+        ti = self.tindex
+        if not dt_ticks:
+            return self
+        result = object.__new__(Series)
+        indexes = {**self.indexes, "time": ti.shift(int(dt_ticks))}
+        object.__setattr__(result, "data", self.data)
+        object.__setattr__(result, "dims", self.dims)
+        object.__setattr__(result, "indexes", MappingProxyType(indexes))
+        return result
 
     def concat(self, other: object) -> Series:
-        """Glue ``other`` (a ``Series``) onto the end of this series along
-        the time dim."""
+        """Glue another series to the end of this one along time."""
+        from ._concat import concat
+
         if not isinstance(other, Series):
             raise IncompatibleError(f"cannot concat Series with {type(other).__name__}")
-        if self.dims != other.dims:
-            raise IncompatibleError(f"dims differ: {self.dims} vs {other.dims}")
-        if (self.data is None) != (other.data is None):
-            raise IncompatibleError("one operand is index-only, the other has data")
-        for name in self.dims:
-            if name is None or name == "time":
-                continue
-            if not _dim_index_equal(self.dim_index(name), other.dim_index(name)):
-                raise IncompatibleError(f"non-time index for dim {name!r} differs")
-        new_index, left_sel, right_sel = self.tindex.concat(other.tindex)
-        if self.data is None:
-            new_data = None
-        else:
-            axis = self._time_axis()
-            left = self.data if left_sel is None else take(self.data, axis, left_sel)
-            right = other.data if right_sel is None else take(other.data, axis, right_sel)
-            new_data = concat_arrays([left, right], axis)
-        return Series(new_data, self.dims, {**self.indexes, "time": new_index})
+        return concat((self, other))
 
     # ---- non-time positional / label selection --------------------------
     def take_dim(self, name: str, sel: Any) -> Series:
@@ -359,74 +363,69 @@ class Series:
         return Series(new_data, new_dims, new_indexes)
 
     # ---- interpolation / resampling -------------------------------------
-    def interpolate(self, times: Any, *, kind: str = "linear", fill: str = "clamp") -> np.ndarray:
-        """Evaluate the signal at absolute query ``times`` (float seconds or
-        int ticks) by linear interpolation over the time axis.
+    def interpolate(
+        self, times: Any, *, kind: str = "linear", fill: str | float = "clamp"
+    ) -> np.ndarray:
+        """Evaluate at absolute seconds or explicit units, returning NumPy float64."""
+        from ._align import interpolate
 
-        Works for a ``GridIndex`` (grid = sample edges) and a ``StampIndex``
-        (grid = event stamps); a ``SpanIndex`` has no point-wise values and
-        raises ``TypeError``.  The time axis of the result keeps its position
-        in ``dims``; the output is always float64 numpy.
-        """
-        if kind != "linear":
-            raise ValueError(f"unsupported interpolation kind: {kind!r}")
-        ti = self.tindex
-        if isinstance(ti, GridIndex):
-            grid_t = ti.sample_times()
-        elif isinstance(ti, StampIndex):
-            grid_t = ti.abs_stamps
-        elif isinstance(ti, SpanIndex):
-            raise TypeError("SpanIndex has no point-wise values; interpolate is undefined")
-        else:
-            raise TypeError(f"cannot interpolate over {type(ti).__name__}")
-        if self.data is None:
-            raise ValueError("cannot interpolate an index-only Series (data is None)")
-
-        times = np.asarray(times)
-        t_sec = ticks_array_to_secs(times) if times.dtype.kind == "i" else times.astype(np.float64)
-        axis = self._time_axis()
-        vals = np.moveaxis(to_numpy_f64(self.data), axis, -1)  # time last
-        n = vals.shape[-1]
-
-        if n == 0:
-            fill_val = np.nan if fill == "nan" else 0.0
-            out = np.full((*vals.shape[:-1], t_sec.shape[0]), fill_val, dtype=np.float64)
-            return np.moveaxis(out, -1, axis)
-
-        flat = vals.reshape(-1, n)
-        result = np.empty((flat.shape[0], t_sec.shape[0]), dtype=np.float64)
-        for c in range(flat.shape[0]):
-            result[c, :] = np.interp(t_sec, grid_t, flat[c, :])
-        result = result.reshape(*vals.shape[:-1], t_sec.shape[0])
-
-        if fill == "clamp":
-            pass  # np.interp already clamps at the edges
-        elif fill == "nan":
-            mask = (t_sec < grid_t[0]) | (t_sec > grid_t[-1])
-            result[..., mask] = np.nan
-        elif fill == "error":
-            if t_sec[0] < grid_t[0] - 1e-12 or t_sec[-1] > grid_t[-1] + 1e-12:
-                raise ValueError(
-                    f"query times [{t_sec[0]:.6g}, {t_sec[-1]:.6g}] outside data span "
-                    f"[{grid_t[0]:.6g}, {grid_t[-1]:.6g}]"
-                )
-        else:
-            raise ValueError(f"unsupported fill: {fill!r}")
-        return np.moveaxis(result, -1, axis)
+        return interpolate(self, times, kind=kind, fill=fill)
 
     def resample(self, new_sr: SampleRate, *, kind: str = "linear") -> Series:
-        """Resample onto a fresh phase-0 grid at ``new_sr`` over the same
-        declared domain; the result carries a ``GridIndex``.  ``new_sr`` is
-        coerced to an exact ``(num, den)`` fraction (see
-        :func:`~tdseries.indexes.normalize_rate`)."""
-        num, den = normalize_rate(new_sr)
-        sr_float = num / den
-        ti = self.tindex
-        n_new = max(1, round(ticks_to_secs(ti.dur_ticks) * sr_float))
-        grid_s = ti.t_start + np.arange(n_new) / sr_float
-        vals = self.interpolate(grid_s, kind=kind, fill="clamp")
-        new_index = GridIndex.create((num, den), n_new, t_start=ti.t_start_ticks)
-        return Series(vals, self.dims, {**self.indexes, "time": new_index})
+        """Evaluate on a new phase-zero grid over the original declared domain."""
+        from ._align import resample
+
+        return resample(self, new_sr, kind=kind)
+
+    def resample_on(
+        self,
+        target: Series | TimeIndex,
+        *,
+        kind: str = "linear",
+        fill: str | float = "clamp",
+    ) -> Series:
+        """Evaluate on an explicit target's coordinates, preserving its exact index."""
+        from ._align import resample_on
+
+        return resample_on(self, target, kind=kind, fill=fill)
+
+    def transform(
+        self,
+        fn: Callable[[Any], Any],
+        *,
+        time: Framed,
+        dims: tuple[str | None, ...] | None = None,
+        indexes: Mapping[str, DimIndex] | None = None,
+        output_ticks: tuple[int, int] | None = None,
+    ) -> Series:
+        """Apply a user kernel on a framed grid, optionally for one output window."""
+        from .framing import transform
+
+        return transform(self, fn, time=time, dims=dims, indexes=indexes, output_ticks=output_ticks)
+
+    def __add__(self, other: Any) -> Series:
+        return apply(operator.add, self, other)
+
+    def __radd__(self, other: Any) -> Series:
+        return apply(operator.add, other, self)
+
+    def __sub__(self, other: Any) -> Series:
+        return apply(operator.sub, self, other)
+
+    def __rsub__(self, other: Any) -> Series:
+        return apply(operator.sub, other, self)
+
+    def __mul__(self, other: Any) -> Series:
+        return apply(operator.mul, self, other)
+
+    def __rmul__(self, other: Any) -> Series:
+        return apply(operator.mul, other, self)
+
+    def __truediv__(self, other: Any) -> Series:
+        return apply(operator.truediv, self, other)
+
+    def __rtruediv__(self, other: Any) -> Series:
+        return apply(operator.truediv, other, self)
 
     # ---- data replacement ----------------------------------------------
     def with_data(self, new_data: Any) -> Series:
@@ -434,7 +433,7 @@ class Series:
         new_shape = tuple(new_data.shape)
         if new_shape != self.shape:
             raise ValueError(f"with_data shape {new_shape} != current shape {self.shape}")
-        return Series(new_data, self.dims, dict(self.indexes))
+        return Series(new_data, self.dims, self.indexes)
 
     def map_data(self, fn: Any) -> Series:
         """``with_data(fn(data))`` sugar; index-only series pass through."""
@@ -466,9 +465,6 @@ class Series:
             return NotImplemented
         return self.equal(other)
 
-    def __hash__(self) -> int:
-        return id(self)
-
 
 # =========================================================================
 # Factory functions
@@ -485,13 +481,13 @@ def uniform(
     sr: SampleRate,
     *,
     dims: tuple[str | None, ...] | None = None,
-    t_start: float | int = 0.0,
-    phase: float = 0.0,
+    t_start: TimeLike = 0.0,
+    phase: float | Fraction = 0.0,
 ) -> Series:
     """A uniformly-sampled series on a ``GridIndex``.  ``dims`` defaults to
     ``(None, ..., "time")``; ``sr`` is coerced to an exact ``(num, den)``
-    fraction (see :func:`~tdseries.indexes.normalize_rate`); ``t_start`` is float
-    seconds or int ticks."""
+    fraction (see :func:`~tdseries.indexes.normalize_rate`); ``t_start`` is
+    seconds unless explicitly marked with a unit."""
     dims = _default_dims(data.ndim) if dims is None else tuple(dims)
     size = int(data.shape[dims.index("time")])
     idx = GridIndex.create(sr, size, t_start=t_start, phase=phase)
@@ -503,13 +499,13 @@ def events(
     values: Any = None,
     *,
     dims: tuple[str | None, ...] | None = None,
-    t_start: float | int | None = None,
-    t_end: float | int | None = None,
+    t_start: TimeLike | None = None,
+    t_end: TimeLike | None = None,
 ) -> Series:
     """A point-event series on a ``StampIndex``.  ``values=None`` builds an
-    index-only series (``data=None``, ``dims == ("time",)``).  Timestamps are
-    float seconds or int ticks."""
-    idx = StampIndex.from_stamps(np.asarray(timestamps), t_start=t_start, t_end=t_end)
+    index-only series (``data=None``, ``dims == ("time",)``). Timestamps
+    default to seconds; wrap integer nanoseconds with ``td.ticks``."""
+    idx = StampIndex.from_stamps(timestamps, t_start=t_start, t_end=t_end)
     if values is None:
         return Series(None, ("time",), {"time": idx})
     dims = _default_dims(values.ndim) if dims is None else tuple(dims)
@@ -522,15 +518,13 @@ def spans(
     values: Any = None,
     *,
     ids: np.ndarray | None = None,
-    t_start: float | int | None = None,
-    t_end: float | int | None = None,
+    t_start: TimeLike | None = None,
+    t_end: TimeLike | None = None,
     dims: tuple[str | None, ...] | None = None,
 ) -> Series:
     """A half-open interval series on a ``SpanIndex``.  ``values=None`` builds
-    an index-only series.  Bounds are float seconds or int ticks."""
-    idx = SpanIndex.from_spans(
-        np.asarray(starts), np.asarray(ends), ids, t_start=t_start, t_end=t_end
-    )
+    an index-only series. Bounds default to seconds."""
+    idx = SpanIndex.from_spans(starts, ends, ids, t_start=t_start, t_end=t_end)
     if values is None:
         return Series(None, ("time",), {"time": idx})
     dims = _default_dims(values.ndim) if dims is None else tuple(dims)

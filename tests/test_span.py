@@ -9,6 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from tdseries._ticks import ticks
 from tdseries.errors import DomainError
 from tdseries.indexes import SpanIndex
 from tdseries.series import Series, spans
@@ -84,11 +85,11 @@ def test_straddling_span_splits_and_remerges():
     # One span [0.2 s, 0.8 s) in a 1 s domain; cut at 0.5 s.
     dur = 1_000_000_000
     ss = spans(
-        np.array([200_000_000], dtype=np.int64),
-        np.array([800_000_000], dtype=np.int64),
+        ticks(np.array([200_000_000], dtype=np.int64)),
+        ticks(np.array([800_000_000], dtype=np.int64)),
         ids=np.array([42], dtype=np.int64),
         t_start=0,
-        t_end=dur,
+        t_end=ticks(dur),
     )
     left = ss.ticks[0:500_000_000]
     right = ss.ticks[500_000_000:dur]
@@ -116,18 +117,18 @@ def test_straddling_span_splits_and_remerges():
 def test_unrelated_spans_meeting_at_seam_are_not_merged():
     # Two distinct spans touching at t = 0.5 s -- different ids, no merge.
     a = spans(
-        np.array([200_000_000], dtype=np.int64),
-        np.array([500_000_000], dtype=np.int64),
+        ticks(np.array([200_000_000], dtype=np.int64)),
+        ticks(np.array([500_000_000], dtype=np.int64)),
         ids=np.array([1], dtype=np.int64),
         t_start=0,
-        t_end=500_000_000,
+        t_end=ticks(500_000_000),
     )
     b = spans(
-        np.array([500_000_000], dtype=np.int64),
-        np.array([800_000_000], dtype=np.int64),
+        ticks(np.array([500_000_000], dtype=np.int64)),
+        ticks(np.array([800_000_000], dtype=np.int64)),
         ids=np.array([2], dtype=np.int64),
-        t_start=500_000_000,
-        t_end=1_000_000_000,
+        t_start=ticks(500_000_000),
+        t_end=ticks(1_000_000_000),
     )
     joined = a.concat(b)
     ji = _span_index(joined)
@@ -145,12 +146,12 @@ def test_unrelated_spans_meeting_at_seam_are_not_merged():
 def test_values_follow_kept_rows_on_slice():
     # Three spans; the middle one is cut away entirely by the window.
     ss = spans(
-        np.array([0, 400, 800], dtype=np.int64),
-        np.array([100, 500, 900], dtype=np.int64),
+        ticks(np.array([0, 400, 800], dtype=np.int64)),
+        ticks(np.array([100, 500, 900], dtype=np.int64)),
         np.array([10.0, 20.0, 30.0]),
         ids=np.array([1, 2, 3], dtype=np.int64),
         t_start=0,
-        t_end=1000,
+        t_end=ticks(1000),
     )
     sliced = ss.ticks[600:1000]  # only the third span survives
     idx = _span_index(sliced)
@@ -161,12 +162,12 @@ def test_values_follow_kept_rows_on_slice():
 
 def test_values_on_straddle_are_duplicated_then_merged():
     ss = spans(
-        np.array([200], dtype=np.int64),
-        np.array([800], dtype=np.int64),
+        ticks(np.array([200], dtype=np.int64)),
+        ticks(np.array([800], dtype=np.int64)),
         np.array([7.5]),
         ids=np.array([9], dtype=np.int64),
         t_start=0,
-        t_end=1000,
+        t_end=ticks(1000),
     )
     left = ss.ticks[0:500]
     right = ss.ticks[500:1000]
@@ -186,11 +187,11 @@ def test_values_on_straddle_are_duplicated_then_merged():
 
 def test_overlapping_spans_slice_concat_identity():
     ss = spans(
-        np.array([0, 100, 150], dtype=np.int64),
-        np.array([500, 700, 300], dtype=np.int64),
+        ticks(np.array([0, 100, 150], dtype=np.int64)),
+        ticks(np.array([500, 700, 300], dtype=np.int64)),
         ids=np.array([1, 2, 3], dtype=np.int64),
         t_start=0,
-        t_end=1000,
+        t_end=ticks(1000),
     )
     joined = ss.ticks[0:250].concat(ss.ticks[250:1000])
     assert joined.equal(ss)
@@ -203,7 +204,10 @@ def test_overlapping_spans_slice_concat_identity():
 
 def test_index_only_spans_have_no_data():
     ss = spans(
-        np.array([100], dtype=np.int64), np.array([200], dtype=np.int64), t_start=0, t_end=1000
+        ticks(np.array([100], dtype=np.int64)),
+        ticks(np.array([200], dtype=np.int64)),
+        t_start=0,
+        t_end=ticks(1000),
     )
     assert ss.data is None
     assert ss.dims == ("time",)
@@ -211,10 +215,10 @@ def test_index_only_spans_have_no_data():
 
 def test_fresh_ids_generated_when_not_given():
     ss = spans(
-        np.array([100, 300], dtype=np.int64),
-        np.array([200, 400], dtype=np.int64),
+        ticks(np.array([100, 300], dtype=np.int64)),
+        ticks(np.array([200, 400], dtype=np.int64)),
         t_start=0,
-        t_end=1000,
+        t_end=ticks(1000),
     )
     ids = _span_index(ss).ids
     assert ids.shape == (2,)
@@ -223,7 +227,10 @@ def test_fresh_ids_generated_when_not_given():
 
 def test_slice_outside_domain_raises():
     ss = spans(
-        np.array([100], dtype=np.int64), np.array([200], dtype=np.int64), t_start=0, t_end=1000
+        ticks(np.array([100], dtype=np.int64)),
+        ticks(np.array([200], dtype=np.int64)),
+        t_start=0,
+        t_end=ticks(1000),
     )
     with pytest.raises(DomainError):
         ss.ticks[-100:500]
@@ -231,28 +238,28 @@ def test_slice_outside_domain_raises():
 
 def test_shift_roundtrip():
     ss = spans(
-        np.array([200_000_000], dtype=np.int64),
-        np.array([500_000_000], dtype=np.int64),
+        ticks(np.array([200_000_000], dtype=np.int64)),
+        ticks(np.array([500_000_000], dtype=np.int64)),
         t_start=0,
-        t_end=1_000_000_000,
+        t_end=ticks(1_000_000_000),
     )
-    assert ss.shift(5_000_000_000).shift(-5_000_000_000).equal(ss)
+    assert ss.shift_ticks(5_000_000_000).shift_ticks(-5_000_000_000).equal(ss)
 
 
 def test_shift_at_unix_magnitude_is_exact():
     t0 = 1_690_000_000_000_000_000
     ss = spans(
-        np.array([t0 + 100], dtype=np.int64),
-        np.array([t0 + 300], dtype=np.int64),
-        t_start=t0,
-        t_end=t0 + 1000,
+        ticks(np.array([t0 + 100], dtype=np.int64)),
+        ticks(np.array([t0 + 300], dtype=np.int64)),
+        t_start=ticks(t0),
+        t_end=ticks(t0 + 1000),
     )
-    shifted = ss.shift(1)
+    shifted = ss.shift_ticks(1)
     idx = _span_index(shifted)
     assert shifted.t_start_ticks == t0 + 1
     assert int(idx.abs_starts_ticks[0]) == t0 + 101
     assert int(idx.abs_ends_ticks[0]) == t0 + 301
-    assert shifted.shift(-1).equal(ss)
+    assert shifted.shift_ticks(-1).equal(ss)
 
 
 def test_spans_float_bounds_are_seconds():

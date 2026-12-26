@@ -8,6 +8,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from tdseries._ticks import ticks
 from tdseries.errors import DomainError, IncompatibleError
 from tdseries.indexes import StampIndex
 from tdseries.series import Series, events
@@ -72,7 +73,7 @@ def test_event_at_cut_goes_right():
     dur = 1_000_000_000  # 1 s
     stamps = np.array([t0, t0 + 500_000_000, t0 + 900_000_000], dtype=np.int64)
     vals = np.array([10.0, 20.0, 30.0])
-    es = events(stamps, vals, t_start=t0, t_end=t0 + dur)
+    es = events(ticks(stamps), vals, t_start=ticks(t0), t_end=ticks(t0 + dur))
     t_cut = t0 + 500_000_000  # exactly at the second event
     left = es.ticks[t0:t_cut]
     right = es.ticks[t_cut : t0 + dur]
@@ -84,7 +85,12 @@ def test_event_at_cut_goes_right():
 
 
 def test_event_at_domain_start_is_kept():
-    es = events(np.array([0], dtype=np.int64), np.array([1.0]), t_start=0, t_end=100)
+    es = events(
+        ticks(np.array([0], dtype=np.int64)),
+        np.array([1.0]),
+        t_start=0,
+        t_end=ticks(100),
+    )
     half = es.ticks[0:50]
     assert half.shape == (1,)
 
@@ -124,7 +130,7 @@ def test_multi_rotor_values_slice_time_last_axis():
     vals = np.stack(
         [np.arange(m), np.arange(m) + 100, np.arange(m) + 200, np.arange(m) + 300]
     ).astype(np.float64)  # (4, M)
-    es = events(stamps, vals, dims=("rotor", "time"), t_start=0, t_end=1_000_000_000)
+    es = events(ticks(stamps), vals, dims=("rotor", "time"), t_start=0, t_end=ticks(1_000_000_000))
     sl = es.ticks[300_000_000:700_000_000]  # events at 0.3, 0.4, 0.5, 0.6
     assert sl.shape == (4, 4)
     np.testing.assert_array_equal(np.asarray(sl.data)[:, 0], [3, 103, 203, 303])
@@ -149,15 +155,20 @@ def test_multi_rotor_slice_concat_identity(es: Series, data):
 @given(tick_anchors, st.integers(min_value=-(10**15), max_value=10**15))
 def test_shift_roundtrip_at_any_anchor(t0: int, dt: int):
     stamps = np.array([t0 + 1, t0 + 500], dtype=np.int64)
-    es = events(stamps, np.array([1.0, 2.0]), t_start=t0, t_end=t0 + 1000)
-    assert es.shift(dt).shift(-dt).equal(es)
+    es = events(ticks(stamps), np.array([1.0, 2.0]), t_start=ticks(t0), t_end=ticks(t0 + 1000))
+    assert es.shift_ticks(dt).shift_ticks(-dt).equal(es)
 
 
 def test_shift_one_tick_at_unix_magnitude_is_exact():
     t0 = 1_650_000_000_000_000_000
     stamps = np.array([t0, t0 + 123_456_789], dtype=np.int64)
-    es = events(stamps, np.array([1.0, 2.0]), t_start=t0, t_end=t0 + 1_000_000_000)
-    shifted = es.shift(1)
+    es = events(
+        ticks(stamps),
+        np.array([1.0, 2.0]),
+        t_start=ticks(t0),
+        t_end=ticks(t0 + 1_000_000_000),
+    )
+    shifted = es.shift_ticks(1)
     assert shifted.t_start_ticks == t0 + 1
     assert list(_stamp_index(shifted).abs_stamps_ticks) == [t0 + 1, t0 + 123_456_790]
     # Relative storage untouched -- shift is O(1) anchor move.
@@ -166,7 +177,12 @@ def test_shift_one_tick_at_unix_magnitude_is_exact():
 
 def test_shift_float_seconds_at_unix_magnitude():
     t0 = 1_700_000_000_000_000_000
-    es = events(np.array([t0], dtype=np.int64), np.array([5.0]), t_start=t0, t_end=t0 + 100)
+    es = events(
+        ticks(np.array([t0], dtype=np.int64)),
+        np.array([5.0]),
+        t_start=ticks(t0),
+        t_end=ticks(t0 + 100),
+    )
     shifted = es.shift(2.5)  # float = seconds, quantised once
     assert shifted.t_start_ticks == t0 + 2_500_000_000
     assert shifted.shift(-2.5).equal(es)
@@ -178,21 +194,26 @@ def test_shift_float_seconds_at_unix_magnitude():
 
 
 def test_index_only_events_have_no_data():
-    es = events(np.array([100, 200], dtype=np.int64), t_start=0, t_end=1000)
+    es = events(ticks(np.array([100, 200], dtype=np.int64)), t_start=0, t_end=ticks(1000))
     assert es.data is None
     assert es.dims == ("time",)
     assert es.shape == (2,)
 
 
 def test_index_only_slice_concat_identity():
-    es = events(np.array([100, 200, 700], dtype=np.int64), t_start=0, t_end=1000)
+    es = events(ticks(np.array([100, 200, 700], dtype=np.int64)), t_start=0, t_end=ticks(1000))
     joined = es.ticks[0:200].concat(es.ticks[200:1000])
     assert joined.equal(es)
 
 
 def test_concat_index_only_with_data_raises():
-    a = events(np.array([100], dtype=np.int64), np.array([1.0]), t_start=0, t_end=500)
-    b = events(np.array([600], dtype=np.int64), t_start=500, t_end=1000)
+    a = events(
+        ticks(np.array([100], dtype=np.int64)),
+        np.array([1.0]),
+        t_start=0,
+        t_end=ticks(500),
+    )
+    b = events(ticks(np.array([600], dtype=np.int64)), t_start=ticks(500), t_end=ticks(1000))
     with pytest.raises(IncompatibleError):
         a.concat(b)
 
@@ -203,7 +224,7 @@ def test_concat_index_only_with_data_raises():
 
 
 def test_empty_series_slices_to_empty():
-    es = events(np.array([], dtype=np.int64), t_start=0, t_end=1_000_000_000)
+    es = events(ticks(np.array([], dtype=np.int64)), t_start=0, t_end=ticks(1_000_000_000))
     half = es.ticks[0:500_000_000]
     assert half.shape == (0,)
     assert half.t_end_ticks == 500_000_000
@@ -211,7 +232,10 @@ def test_empty_series_slices_to_empty():
 
 def test_slice_outside_domain_raises():
     es = events(
-        np.array([100_000_000], dtype=np.int64), np.array([1.0]), t_start=0, t_end=1_000_000_000
+        ticks(np.array([100_000_000], dtype=np.int64)),
+        np.array([1.0]),
+        t_start=0,
+        t_end=ticks(1_000_000_000),
     )
     with pytest.raises(DomainError):
         es.ticks[-100_000_000:500_000_000]

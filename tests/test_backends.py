@@ -150,7 +150,7 @@ def test_backend_preserved_through_ops(backend: str, us: Series, data):
     a, b, c = data.draw(_cuts(us, 3))
     assert _is_native(us.ticks[a:b].data, backend)  # slice
     assert _is_native(us.ticks[a:b].concat(us.ticks[b:c]).data, backend)  # concat
-    assert _is_native(us.shift(1).data, backend)  # shift (anchor-only, O(1))
+    assert _is_native(us.shift_ticks(1).data, backend)  # shift (anchor-only, O(1))
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

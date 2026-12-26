@@ -23,15 +23,19 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from operator import index as exact_int
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
 
 from ._array import is_tensor
-from ._ticks import seconds_to_ticks_exact, ticks_to_secs, to_ticks
+from ._display import LeafInfo, describe, render
+from ._ticks import Tick, TimeLike, ticks_to_secs, to_ticks
 from .errors import DimensionError, DomainError, IncompatibleError
 from .indexes import LabelIndex
 from .series import Series, wrap
+from .windows import Windowed
 
 # =========================================================================
 # Entry helpers — classify / re-anchor / compare
@@ -54,29 +58,8 @@ def _is_temporal(value: Any) -> bool:
     pure metadata bundle — is itself invariant: it survives time slicing and
     is never re-anchored."""
     if isinstance(value, Frame):
-        return any(_is_temporal(v) for v in value.entries.values())
+        return value.has_time
     return isinstance(value, Series) and value.has_time
-
-
-def _abs_start(value: Any) -> int:
-    return value.t_start_ticks
-
-
-def _abs_end(value: Any) -> int:
-    return value.t_end_ticks
-
-
-def _shift_entry(value: Any, dt_ticks: int) -> Any:
-    """Shift a temporal entry (``Series`` or ``Frame``) by ``dt`` ticks."""
-    return value.shift(dt_ticks)
-
-
-def _slice_entry(value: Any, a_ticks: int, b_ticks: int) -> Any:
-    return value.slice_ticks(a_ticks, b_ticks)
-
-
-def _concat_entry(left: Any, right: Any) -> Any:
-    return left.concat(right)
 
 
 def _invariant_equal(a: Any, b: Any) -> bool:
@@ -94,7 +77,7 @@ def _invariant_equal(a: Any, b: Any) -> bool:
 
 
 @dataclass(frozen=True, eq=False, init=False)
-class Frame:
+class Frame(Windowed):
     """Immutable, dict-like container of named temporal and invariant entries.
 
     The mapping passed to the constructor is interpreted as **absolute**;
@@ -102,23 +85,24 @@ class Frame:
     the hull ``[t_start, t_end)`` (inferred from the children when not given).
     """
 
-    entries: dict[str, Any] = field(default_factory=dict)
+    entries: Mapping[str, Any] = field(default_factory=dict)
     t_start_ticks: int = 0
     dur_ticks: int = 0
+    has_time: bool = False
 
     # ---- construction ---------------------------------------------------
     def __init__(
         self,
         entries: Mapping[str, Any] | None = None,
         *,
-        t_start: float | int | None = None,
-        t_end: float | int | None = None,
+        t_start: TimeLike | None = None,
+        t_end: TimeLike | None = None,
     ) -> None:
         norm = {k: _wrap_entry(v) for k, v in (entries or {}).items()}
         temporal = [v for v in norm.values() if _is_temporal(v)]
         if temporal:
-            hull_start = min(_abs_start(v) for v in temporal)
-            hull_end = max(_abs_end(v) for v in temporal)
+            hull_start = min(v.t_start_ticks for v in temporal)
+            hull_end = max(v.t_end_ticks for v in temporal)
         else:
             hull_start = 0
             hull_end = 0
@@ -132,23 +116,44 @@ class Frame:
         if te < t0:
             raise ValueError(f"frame duration < 0 (t_start={t0} > t_end={te})")
 
-        local = {k: (_shift_entry(v, -t0) if _is_temporal(v) else v) for k, v in norm.items()}
-        object.__setattr__(self, "entries", local)
-        object.__setattr__(self, "t_start_ticks", t0)
-        object.__setattr__(self, "dur_ticks", te - t0)
+        if t0:
+            for k, v in norm.items():
+                if _is_temporal(v):
+                    norm[k] = v.shift_ticks(-t0)
+        object.__setattr__(self, "entries", MappingProxyType(norm))
+        object.__setattr__(self, "t_start_ticks", Tick(t0))
+        object.__setattr__(self, "dur_ticks", Tick(te - t0))
+        object.__setattr__(self, "has_time", bool(temporal))
         _validate_dims(self)
 
     @classmethod
     def _from_local(
-        cls, local_entries: Mapping[str, Any], t_start_ticks: int, dur_ticks: int
+        cls,
+        local_entries: Mapping[str, Any],
+        t_start_ticks: int,
+        dur_ticks: int,
+        has_time: bool | None = None,
     ) -> Frame:
         """Build from entries already stored frame-relative; bypasses
         re-basing and validation (internal fast path)."""
         self = object.__new__(cls)
-        object.__setattr__(self, "entries", dict(local_entries))
-        object.__setattr__(self, "t_start_ticks", int(t_start_ticks))
-        object.__setattr__(self, "dur_ticks", int(dur_ticks))
+        if has_time is None:
+            has_time = any(_is_temporal(v) for v in local_entries.values())
+        if not isinstance(local_entries, MappingProxyType):
+            local_entries = MappingProxyType(local_entries)
+        object.__setattr__(self, "entries", local_entries)
+        object.__setattr__(self, "t_start_ticks", Tick(t_start_ticks))
+        object.__setattr__(self, "dur_ticks", Tick(dur_ticks))
+        object.__setattr__(self, "has_time", has_time)
         return self
+
+    def __reduce__(self):
+        return Frame._from_local, (
+            dict(self.entries),
+            self.t_start_ticks,
+            self.dur_ticks,
+            self.has_time,
+        )
 
     def _abs(self) -> dict[str, Any]:
         """Entries re-anchored to absolute time (temporal ones shifted)."""
@@ -156,7 +161,7 @@ class Frame:
             return dict(self.entries)
         out: dict[str, Any] = {}
         for k, v in self.entries.items():
-            out[k] = _shift_entry(v, self.t_start_ticks) if _is_temporal(v) else v
+            out[k] = v.shift_ticks(self.t_start_ticks) if _is_temporal(v) else v
         return out
 
     # ---- domain ---------------------------------------------------------
@@ -184,7 +189,7 @@ class Frame:
     def __getitem__(self, key: str) -> Any:
         v = self.entries[key]
         if self.t_start_ticks != 0 and _is_temporal(v):
-            return _shift_entry(v, self.t_start_ticks)
+            return v.shift_ticks(self.t_start_ticks)
         return v
 
     def __contains__(self, key: object) -> bool:
@@ -229,14 +234,23 @@ class Frame:
         with ``expand=False`` the declared domain is preserved and a temporal
         value that extends past it raises ``DomainError``."""
         value = _wrap_entry(value)
-        abs_entries = {**self._abs(), name: value}
-        if expand and _is_temporal(value):
-            new_t0 = min(self.t_start_ticks, _abs_start(value))
-            new_te = max(self.t_end_ticks, _abs_end(value))
-        else:
-            new_t0 = self.t_start_ticks
-            new_te = self.t_end_ticks
-        return Frame(abs_entries, t_start=new_t0, t_end=new_te)
+        start, end = self.t_start_ticks, self.t_end_ticks
+        if _is_temporal(value):
+            if expand:
+                start = min(start, value.t_start_ticks)
+                end = max(end, value.t_end_ticks)
+            elif value.t_start_ticks < start or value.t_end_ticks > end:
+                raise DomainError(f"entry {name!r} outside frame domain")
+            value = value.shift_ticks(-start)
+        local = dict(self.entries)
+        if start != self.t_start_ticks:
+            for k, v in local.items():
+                if k != name and _is_temporal(v):
+                    local[k] = v.shift_ticks(self.t_start_ticks - start)
+        local[name] = value
+        result = Frame._from_local(local, start, end - start)
+        _validate_dims(result)
+        return result
 
     def with_entry(self, name: str, value: Any, *, expand: bool = True) -> Frame:
         """Return a new frame with ``name`` set to ``value``.  By default the
@@ -266,7 +280,7 @@ class Frame:
         abs_entries = {**self._abs(), **other._abs()}
         new_t0 = min(self.t_start_ticks, other.t_start_ticks)
         new_te = max(self.t_end_ticks, other.t_end_ticks)
-        return Frame(abs_entries, t_start=new_t0, t_end=new_te)
+        return Frame(abs_entries, t_start=Tick(new_t0), t_end=Tick(new_te))
 
     # ---- time ops -------------------------------------------------------
     @property
@@ -277,11 +291,23 @@ class Frame:
     def ticks(self) -> _FrameTicksSlicer:
         return _FrameTicksSlicer(self)
 
-    def shift(self, dt: float | int) -> Frame:
-        d = to_ticks(dt)
-        if d == 0:
+    def shift(self, dt: TimeLike) -> Frame:
+        """Move the frame by seconds or an explicit unit, sharing its entire tree."""
+        return self.shift_ticks(to_ticks(dt))
+
+    def shift_ticks(self, dt_ticks: int) -> Frame:
+        if not isinstance(dt_ticks, (int, np.integer)):
+            raise TypeError("shift_ticks expects an integer tick offset")
+        if not dt_ticks:
             return self
-        return Frame._from_local(self.entries, self.t_start_ticks + d, self.dur_ticks)
+        return Frame._from_local(
+            self.entries, self.t_start_ticks + int(dt_ticks), self.dur_ticks, self.has_time
+        )
+
+    def read_ticks(self, a_ticks: int, b_ticks: int, *, keys: Iterable[str] | None = None) -> Frame:
+        """Project before reading, so unrequested payloads are never accessed."""
+        frame = self if keys is None else self.select(keys)
+        return frame.slice_ticks(a_ticks, b_ticks)
 
     def slice_ticks(self, a_ticks: int, b_ticks: int) -> Frame:
         """Restrict to absolute ``[a, b)`` ticks; the window must lie inside
@@ -290,57 +316,23 @@ class Frame:
         t0, t1 = self.t_start_ticks, self.t_end_ticks
         if a_ticks < t0 or b_ticks > t1 or a_ticks > b_ticks:
             raise DomainError(f"slice({a_ticks}, {b_ticks}) outside [{t0}, {t1}] (ticks)")
-        new_entries: dict[str, Any] = {}
-        for k, v in self._abs().items():
-            if _is_temporal(v):
-                a_eff = max(a_ticks, _abs_start(v))
-                b_eff = min(b_ticks, _abs_end(v))
-                if a_eff <= b_eff:
-                    new_entries[k] = _slice_entry(v, a_eff, b_eff)
-            else:
-                new_entries[k] = v
-        return Frame(new_entries, t_start=a_ticks, t_end=b_ticks)
+        a, b = exact_int(a_ticks) - int(t0), exact_int(b_ticks) - int(t0)
+        local: dict[str, Any] = {}
+        for k, v in self.entries.items():
+            if not _is_temporal(v):
+                local[k] = v
+                continue
+            lo = max(a, v.t_start_ticks)
+            hi = min(b, v.t_end_ticks)
+            if lo <= hi:
+                local[k] = v.slice_ticks(lo, hi).shift_ticks(-a)
+        return Frame._from_local(local, a_ticks, b - a, self.has_time)
 
     def concat(self, other: Frame) -> Frame:
-        """Glue ``other`` along time so its domain begins at
-        ``self.t_end_ticks``.  Keys union; temporal children concat, invariant
-        entries must agree, one-sided entries carry over (temporal shifted)."""
-        delta = self.dur_ticks
-        self_abs = self._abs()
-        other_abs = other._abs()
-        new_entries: dict[str, Any] = {}
-        for name in set(self_abs) | set(other_abs):
-            in_self = name in self_abs
-            in_other = name in other_abs
-            if in_self and in_other:
-                a = self_abs[name]
-                b = other_abs[name]
-                a_temporal = _is_temporal(a)
-                b_temporal = _is_temporal(b)
-                if a_temporal and b_temporal:
-                    new_entries[name] = _concat_entry(
-                        a, _shift_entry(b, delta - other.t_start_ticks)
-                    )
-                elif not a_temporal and not b_temporal:
-                    if not _invariant_equal(a, b):
-                        raise IncompatibleError(f"invariant entry {name!r} conflicts on concat")
-                    new_entries[name] = a
-                else:
-                    raise IncompatibleError(
-                        f"entry {name!r} is temporal on one side, invariant on the other"
-                    )
-            elif in_self:
-                new_entries[name] = self_abs[name]
-            else:
-                v = other_abs[name]
-                new_entries[name] = (
-                    _shift_entry(v, delta - other.t_start_ticks) if _is_temporal(v) else v
-                )
-        return Frame(
-            new_entries,
-            t_start=self.t_start_ticks,
-            t_end=self.t_start_ticks + self.dur_ticks + other.dur_ticks,
-        )
+        """Place the right frame at this frame's end, preserving child offsets."""
+        from ._concat import concat
+
+        return concat((self, other))
 
     # ---- dim ops (recursive over Series leaves) -------------------------
     @property
@@ -362,13 +354,13 @@ class Frame:
                 new_entries[k] = v._map_series(fn)
             else:
                 new_entries[k] = v
-        return Frame._from_local(new_entries, self.t_start_ticks, self.dur_ticks)
+        return Frame._from_local(new_entries, self.t_start_ticks, self.dur_ticks, self.has_time)
 
     def _slice_dim(self, dim: str, sel: Any) -> Frame:
         if dim == "time":
             raise DimensionError("cannot positionally slice 'time'; use .time / .ticks")
         sizes: set[int] = set()
-        for _, s in self.leaves():
+        for s in self._local_leaves():
             if dim in s.dims:
                 sizes.add(s.dim_size(dim))
         if not sizes:
@@ -383,7 +375,7 @@ class Frame:
         if dim == "time":
             raise DimensionError("cannot label-select 'time'; use .time / .ticks")
         found = False
-        for _, s in self.leaves():
+        for s in self._local_leaves():
             if dim in s.dims:
                 found = True
                 if not isinstance(s.indexes.get(dim), LabelIndex):
@@ -394,14 +386,45 @@ class Frame:
 
     # ---- introspection --------------------------------------------------
     def leaves(self, prefix: str = "") -> Iterator[tuple[str, Series]]:
-        """Iterate ``(dotted_path, Series)`` over every ``Series`` leaf, with
-        each temporal leaf re-anchored to absolute time."""
-        for k, v in self._abs().items():
+        """Yield dotted paths and absolute Series, re-anchoring only requested leaves."""
+        for k in self.entries:
+            v = self[k]
             path = f"{prefix}{k}"
             if isinstance(v, Series):
                 yield path, v
             elif isinstance(v, Frame):
                 yield from v.leaves(prefix=f"{path}.")
+
+    def _local_leaves(self) -> Iterator[Series]:
+        for v in self.entries.values():
+            if isinstance(v, Series):
+                yield v
+            elif isinstance(v, Frame):
+                yield from v._local_leaves()
+
+    @property
+    def dims(self) -> dict[str, tuple[int, ...]]:
+        """Distinct axis sizes per named dimension, including ragged dimensions."""
+        sizes: dict[str, set[int]] = {}
+        for s in self._local_leaves():
+            for name, n in zip(s.dims, s.shape, strict=True):
+                if name is not None:
+                    sizes.setdefault(name, set()).add(n)
+        return {name: tuple(sorted(ns)) for name, ns in sizes.items()}
+
+    @property
+    def schema(self) -> dict[str, LeafInfo]:
+        """Series metadata by dotted path, without reading payloads."""
+        return {path: describe(s) for path, s in self.leaves()}
+
+    def _ipython_key_completions_(self) -> list[str]:
+        return list(self.entries)
+
+    def __repr__(self) -> str:
+        return render(self)
+
+    def _repr_html_(self) -> str:
+        return render(self, html=True)
 
     def map_data(self, fn: Any) -> Frame:
         """Apply ``fn`` to every ``Series`` leaf's data (e.g. numpy to torch),
@@ -412,7 +435,7 @@ class Frame:
                 new_entries[k] = v.map_data(fn)
             else:
                 new_entries[k] = v
-        return Frame._from_local(new_entries, self.t_start_ticks, self.dur_ticks)
+        return Frame._from_local(new_entries, self.t_start_ticks, self.dur_ticks, self.has_time)
 
     # ---- equality -------------------------------------------------------
     def equal(self, other: object) -> bool:
@@ -439,9 +462,6 @@ class Frame:
             return NotImplemented
         return self.equal(other)
 
-    def __hash__(self) -> int:
-        return id(self)
-
 
 # =========================================================================
 # Tree-wide dim validation
@@ -455,7 +475,7 @@ def _validate_dims(frame: Frame) -> None:
     range_sizes: dict[str, int] = {}
     label_dims: set[str] = set()
     range_dims: set[str] = set()
-    for _, s in frame.leaves():
+    for s in frame._local_leaves():
         for name in s.dims:
             if name is None or name == "time":
                 continue
@@ -496,8 +516,8 @@ class _FrameTimeSlicer:
         if key.step is not None:
             raise ValueError("slice step is not supported on .time")
         f = self._f
-        a = f.t_start_ticks if key.start is None else seconds_to_ticks_exact(key.start)
-        b = f.t_end_ticks if key.stop is None else seconds_to_ticks_exact(key.stop)
+        a = f.t_start_ticks if key.start is None else to_ticks(key.start)
+        b = f.t_end_ticks if key.stop is None else to_ticks(key.stop)
         return f.slice_ticks(a, b)
 
 

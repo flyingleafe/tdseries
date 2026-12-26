@@ -2,7 +2,7 @@
 
 Time is a first-class dimension indexed in exact int64 ticks
 (``TICKS_PER_SECOND = 1e9``); slice / concat / shift compose exactly:
-``frame.ticks[a:b] + frame.ticks[b:c] == frame.ticks[a:c]``.
+``frame.ticks[a:b].concat(frame.ticks[b:c]) == frame.ticks[a:c]``.
 
 Usage::
 
@@ -22,9 +22,15 @@ Usage::
     one = frame["rps"]               # absolute-time Series; frame unchanged
 """
 
-from ._ticks import TICKS_PER_SECOND, secs_to_ticks, ticks_to_secs
+from ._align import align
+from ._array import Sliceable
+from ._concat import concat
+from ._display import LeafInfo
+from ._ops import apply
+from ._ticks import TICKS_PER_SECOND, ms, secs_to_ticks, ticks, ticks_to_secs, us
 from .errors import DimensionError, DomainError, IncompatibleError
 from .frame import Frame
+from .framing import Framed
 from .indexes import (
     DimIndex,
     GridIndex,
@@ -37,6 +43,7 @@ from .indexes import (
     normalize_rate,
 )
 from .series import Series, events, spans, uniform, wrap
+from .windows import FrameSource, windows
 
 __all__ = [
     "TICKS_PER_SECOND",
@@ -44,20 +51,31 @@ __all__ = [
     "DimensionError",
     "DomainError",
     "Frame",
+    "FrameSource",
+    "Framed",
     "GridIndex",
     "IncompatibleError",
     "LabelIndex",
+    "LeafInfo",
     "RangeIndex",
     "SampleRate",
     "Series",
+    "Sliceable",
     "SpanIndex",
     "StampIndex",
     "TimeIndex",
+    "align",
+    "apply",
+    "concat",
     "events",
+    "ms",
     "normalize_rate",
     "secs_to_ticks",
     "spans",
+    "ticks",
     "ticks_to_secs",
     "uniform",
+    "us",
+    "windows",
     "wrap",
 ]

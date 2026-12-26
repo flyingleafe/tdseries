@@ -58,16 +58,11 @@ qualify. Planned adapters: video decoders (PyAV / decord) for the
 video-editor case, chunked columnar stores (parquet/zarr) for finance and
 observability.
 
-## Element-wise operator layer
-
-Arithmetic dunders are reserved (see `DESIGN.md` § Operators) and absent
-until the `align` / named-dim-broadcast / `apply` layer is implemented.
-Implementation order: `interpolate(kind="previous"|"nearest")` ->
-`resample_on` -> `align` -> `apply` + dunders.
-
 ## Stateful streaming
 
-Stateless pull execution is the v1 model. Carrying state across chunks
+Stateless window reads are the core model. Dataset pipelines, prefetch,
+shuffling, batching and storage management belong in `dload`; plotting
+belongs in `tdplot`. Carrying state across chunks
 (RNN hidden state, streaming-conv context caches) stays out of scope: that
 state belongs to the model, not the time algebra. Revisit only if a
 concrete consumer shows the boundary is wrong.

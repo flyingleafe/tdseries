@@ -18,6 +18,7 @@ from tdseries import (
     Series,
     events,
     spans,
+    ticks,
     uniform,
     wrap,
 )
@@ -52,17 +53,17 @@ def mixed_frame(draw) -> Frame:
         ),
         dtype=np.float64,
     )
-    audio = uniform(samples, sr=sr, t_start=t0)
+    audio = uniform(samples, sr=sr, t_start=ticks(t0))
     dur = audio.duration_ticks
     t1 = audio.t_end_ticks
 
     m = draw(st.integers(min_value=0, max_value=8))
     stamps, values = draw(sorted_stamps_with_values(t0, dur, m))
-    rps = events(stamps, values, t_start=t0, t_end=t1)
+    rps = events(ticks(stamps), values, t_start=ticks(t0), t_end=ticks(t1))
 
     k = draw(st.integers(min_value=0, max_value=3))
     starts, ends = draw(span_bounds(t0, dur, k))
-    vad = spans(starts, ends, t_start=t0, t_end=t1)
+    vad = spans(ticks(starts), ticks(ends), t_start=ticks(t0), t_end=ticks(t1))
 
     pos = wrap(
         np.asarray(
@@ -132,7 +133,7 @@ def test_invariants_preserved_unchanged_by_slice(tf: Frame, data):
 @given(mixed_frame(), st.data())
 def test_shift_roundtrip(tf: Frame, data):
     dt = data.draw(st.integers(min_value=-(10**12), max_value=10**12))
-    assert tf.shift(dt).shift(-dt).equal(tf)
+    assert tf.shift_ticks(dt).shift_ticks(-dt).equal(tf)
 
 
 # ---------------------------------------------------------------------------
@@ -141,19 +142,19 @@ def test_shift_roundtrip(tf: Frame, data):
 
 
 def _toy_frame(t0: int = 0) -> Frame:
-    audio = uniform(np.arange(10, dtype=np.float64), sr=10, t_start=t0)
+    audio = uniform(np.arange(10, dtype=np.float64), sr=10, t_start=ticks(t0))
     rps = events(
-        np.array([t0 + 100_000_000, t0 + 500_000_000], dtype=np.int64),
+        ticks(np.array([t0 + 100_000_000, t0 + 500_000_000], dtype=np.int64)),
         np.array([1.0, 2.0]),
-        t_start=t0,
-        t_end=t0 + 1_000_000_000,
+        t_start=ticks(t0),
+        t_end=ticks(t0 + 1_000_000_000),
     )
     return Frame({"audio": audio, "rps": rps, "recording_id": "FLY124"})
 
 
 def test_extracted_child_carries_absolute_t_start():
     tf = _toy_frame(t0=10_000_000_000)
-    shifted = tf.shift(5_000_000_000)
+    shifted = tf.shift_ticks(5_000_000_000)
     child = shifted["audio"]
     assert child.t_start_ticks == 15_000_000_000
     assert child.t_end_ticks == 16_000_000_000
@@ -164,7 +165,7 @@ def test_extraction_does_not_mutate_frame():
     snapshot = _toy_frame(t0=10_000_000_000)
     child = tf["audio"]
     # Mutating (rebuilding) the extracted child leaves the parent untouched.
-    moved = child.shift(7_000_000_000)
+    moved = child.shift_ticks(7_000_000_000)
     assert moved.t_start_ticks == 17_000_000_000
     assert tf["audio"].t_start_ticks == 10_000_000_000
     assert tf.equal(snapshot)
@@ -173,13 +174,13 @@ def test_extraction_does_not_mutate_frame():
 def test_shift_does_not_mutate_original():
     tf = _toy_frame(t0=0)
     snapshot = _toy_frame(t0=0)
-    _ = tf.shift(3_000_000_000)
+    _ = tf.shift_ticks(3_000_000_000)
     assert tf.equal(snapshot)
 
 
 def test_extracted_child_equals_standalone_series():
     t0 = 2_000_000_000
-    audio = uniform(np.arange(10, dtype=np.float64), sr=10, t_start=t0)
+    audio = uniform(np.arange(10, dtype=np.float64), sr=10, t_start=ticks(t0))
     tf = Frame({"audio": audio})
     assert tf["audio"].equal(audio)
 
@@ -219,7 +220,7 @@ def test_slice_outside_domain_raises():
 
 
 def _frame_with_scalar(t0: int, rid: str) -> Frame:
-    audio = uniform(np.arange(10, dtype=np.float64), sr=10, t_start=t0)
+    audio = uniform(np.arange(10, dtype=np.float64), sr=10, t_start=ticks(t0))
     return Frame({"audio": audio, "recording_id": rid})
 
 
@@ -256,7 +257,10 @@ def test_concat_one_sided_entries_carried_over():
     b = Frame(
         {
             "rps": events(
-                np.array([100], dtype=np.int64), np.array([1.0]), t_start=0, t_end=1_000_000_000
+                ticks(np.array([100], dtype=np.int64)),
+                np.array([1.0]),
+                t_start=0,
+                t_end=ticks(1_000_000_000),
             )
         }
     )
@@ -283,7 +287,14 @@ def test_plus_operator_is_not_concat():
 def test_merge_disjoint_keys_union():
     a = Frame({"audio": uniform(np.arange(10.0), sr=10, t_start=0)})
     b = Frame(
-        {"rps": events(np.array([100], dtype=np.int64), np.array([1.0]), t_start=0, t_end=500)}
+        {
+            "rps": events(
+                ticks(np.array([100], dtype=np.int64)),
+                np.array([1.0]),
+                t_start=0,
+                t_end=ticks(500),
+            )
+        }
     )
     merged = a.merge(b)
     assert set(merged.keys()) == {"audio", "rps"}
@@ -305,7 +316,7 @@ def test_merge_collision_overwrite_takes_other():
 
 def test_merge_hull_is_union():
     a = Frame({"x": uniform(np.arange(10.0), sr=10, t_start=0)})
-    b = Frame({"y": uniform(np.arange(10.0), sr=10, t_start=2_000_000_000)})
+    b = Frame({"y": uniform(np.arange(10.0), sr=10, t_start=ticks(2_000_000_000))})
     merged = a.merge(b)
     assert merged.t_start_ticks == 0
     assert merged.t_end_ticks == 3_000_000_000
@@ -337,7 +348,7 @@ def test_drop_removes_keys():
 
 def test_with_entry_adds_and_expands_hull():
     tf = _toy_frame(t0=0)  # domain [0, 1 s)
-    late = uniform(np.zeros(5), sr=10, t_start=5_000_000_000)
+    late = uniform(np.zeros(5), sr=10, t_start=ticks(5_000_000_000))
     extended = tf.with_entry("late", late)
     assert "late" in extended
     assert extended.t_start_ticks == 0
@@ -362,7 +373,7 @@ def test_with_entry_auto_wraps_raw_arrays():
 
 def test_with_entry_expand_false_keeps_domain_when_value_fits():
     tf = _toy_frame(t0=0)  # declared [0, 1 s)
-    inside = uniform(np.zeros(5), sr=10, t_start=200_000_000)
+    inside = uniform(np.zeros(5), sr=10, t_start=ticks(200_000_000))
     kept = tf.with_entry("inside", inside, expand=False)
     assert kept.t_start_ticks == tf.t_start_ticks
     assert kept.t_end_ticks == tf.t_end_ticks
@@ -371,7 +382,7 @@ def test_with_entry_expand_false_keeps_domain_when_value_fits():
 
 def test_with_entry_expand_false_raises_when_value_outside():
     tf = _toy_frame(t0=0)  # declared [0, 1 s)
-    late = uniform(np.zeros(5), sr=10, t_start=5_000_000_000)
+    late = uniform(np.zeros(5), sr=10, t_start=ticks(5_000_000_000))
     with pytest.raises(DomainError):
         tf.with_entry("late", late, expand=False)
 
@@ -421,12 +432,12 @@ def test_map_entry_shrink_keeps_declared_domain():
 def test_map_entry_temporal_result_outside_domain_raises():
     tf = _toy_frame(t0=0)
     with pytest.raises(DomainError):
-        tf.map_entry("audio", lambda s: s.shift(1_000_000_000))
+        tf.map_entry("audio", lambda s: s.shift_ticks(1_000_000_000))
 
 
 def test_map_entry_expand_true_expands_hull():
     tf = _toy_frame(t0=0)  # declared [0, 1 s)
-    mapped = tf.map_entry("audio", lambda s: s.shift(1_000_000_000), expand=True)
+    mapped = tf.map_entry("audio", lambda s: s.shift_ticks(1_000_000_000), expand=True)
     assert mapped.t_start_ticks == 0
     assert mapped.t_end_ticks == 2_000_000_000
     assert mapped["audio"].t_start_ticks == 1_000_000_000
@@ -497,11 +508,11 @@ def test_dict_protocol():
 def _nested_frame(t0: int = 0) -> Frame:
     inner = Frame(
         {
-            "audio": uniform(np.arange(10, dtype=np.float64), sr=10, t_start=t0),
+            "audio": uniform(np.arange(10, dtype=np.float64), sr=10, t_start=ticks(t0)),
             "recording_id": "inner-rec",
         }
     )
-    outer_audio = uniform(np.arange(20, dtype=np.float64), sr=20, t_start=t0)
+    outer_audio = uniform(np.arange(20, dtype=np.float64), sr=20, t_start=ticks(t0))
     return Frame({"inner": inner, "audio": outer_audio})
 
 
@@ -520,13 +531,13 @@ def test_nested_frame_slices_with_parent():
 
 def test_nested_frame_shifts_with_parent():
     tf = _nested_frame(t0=0)
-    shifted = tf.shift(1_000_000_000)
+    shifted = tf.shift_ticks(1_000_000_000)
     inner = shifted["inner"]
     assert isinstance(inner, Frame)
     assert inner.t_start_ticks == 1_000_000_000
     assert inner["audio"].t_start_ticks == 1_000_000_000
     # Round trip restores the original exactly.
-    assert shifted.shift(-1_000_000_000).equal(tf)
+    assert shifted.shift_ticks(-1_000_000_000).equal(tf)
 
 
 def test_nested_frame_slice_concat_identity():

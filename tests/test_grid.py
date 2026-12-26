@@ -12,6 +12,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from tdseries._ticks import ticks
 from tdseries.errors import DomainError, IncompatibleError
 from tdseries.indexes import GridIndex
 from tdseries.series import Series, uniform
@@ -47,7 +48,7 @@ def rational_uniform_series(draw, min_n: int = 1, max_n: int = 64) -> Series:
         ),
         dtype=np.float64,
     )
-    idx = GridIndex.create(Fraction(sr, hop), n, t_start=t0)
+    idx = GridIndex.create(Fraction(sr, hop), n, t_start=ticks(t0))
     return Series(data, ("time",), {"time": idx})
 
 
@@ -175,17 +176,17 @@ def test_ticks_accessor_rejects_float_bounds():
 
 def test_concat_mismatched_sample_rate_raises():
     a = uniform(np.arange(10.0), sr=10, t_start=0)
-    b = uniform(np.arange(10.0), sr=20, t_start=1_000_000_000)
+    b = uniform(np.arange(10.0), sr=20, t_start=ticks(1_000_000_000))
     with pytest.raises(IncompatibleError):
         a.concat(b)
 
 
 def test_plus_operator_is_not_concat():
-    # ``+`` is reserved for future aligned element-wise ops; concatenation is
-    # the named ``.concat`` method only.
+    # ``+`` is strict element-wise addition and requires identical time
+    # indexes; concatenation is the named ``.concat`` method only.
     a = uniform(np.arange(5.0), sr=10, t_start=0)
-    b = uniform(np.arange(5.0), sr=10, t_start=500_000_000)
-    with pytest.raises(TypeError):
+    b = uniform(np.arange(5.0), sr=10, t_start=ticks(500_000_000))
+    with pytest.raises(IncompatibleError):
         operator.add(cast(Any, a), b)
 
 
@@ -252,13 +253,13 @@ def test_rational_many_cuts_rejoin(us: Series, data):
 @pytest.mark.parametrize("hop", [160, 256, 441, 512])
 def test_framed_rate_normalization_stable(sr: int, hop: int):
     t0 = 1_700_000_000_000_000_000
-    base = GridIndex.create(sr, 100, t_start=t0)
+    base = GridIndex.create(sr, 100, t_start=ticks(t0))
     framed_rate = Fraction(base.sr_num, base.sr_den * hop)
     assert framed_rate == Fraction(sr, hop)
     # Multiplying the framed rate back by the hop must reduce exactly to the
     # original audio rate; a grid rebuilt with it .equal()s the original.
     mapped_back = framed_rate * hop
-    rebuilt = GridIndex.create(mapped_back, 100, t_start=t0)
+    rebuilt = GridIndex.create(mapped_back, 100, t_start=ticks(t0))
     assert rebuilt.equal(base)
 
 
@@ -268,7 +269,7 @@ def test_framed_rate_roundtrip_after_ops(us: Series, data):
     hop = data.draw(_framed_hops)
     a, b = data.draw(_cuts(us, 2))
     dt = data.draw(st.integers(min_value=-1_000_000_000_000, max_value=1_000_000_000_000))
-    ti = us.ticks[a:b].shift(dt).tindex
+    ti = us.ticks[a:b].shift_ticks(dt).tindex
     assert isinstance(ti, GridIndex)
     framed_rate = Fraction(ti.sr_num, ti.sr_den * hop)
     mapped_back = framed_rate * hop
@@ -293,7 +294,7 @@ def test_framed_rate_roundtrip_after_ops(us: Series, data):
 @given(uniform_series(), st.data())
 def test_shift_roundtrip_ticks(us: Series, data):
     dt = data.draw(st.integers(min_value=-10_000_000_000, max_value=10_000_000_000))
-    assert us.shift(dt).shift(-dt).equal(us)
+    assert us.shift_ticks(dt).shift_ticks(-dt).equal(us)
 
 
 @settings(deadline=None, max_examples=100)
@@ -302,17 +303,17 @@ def test_rational_shift_roundtrip_ticks(us: Series, data):
     """Shift roundtrips exactly for fractional rates, including at the
     Unix-epoch-magnitude anchors drawn by the strategy."""
     dt = data.draw(st.integers(min_value=-10_000_000_000, max_value=10_000_000_000))
-    assert us.shift(dt).shift(-dt).equal(us)
+    assert us.shift_ticks(dt).shift_ticks(-dt).equal(us)
 
 
 def test_shift_roundtrip_seconds():
-    us = uniform(np.arange(10.0), sr=10, t_start=3_000_000_000)
+    us = uniform(np.arange(10.0), sr=10, t_start=ticks(3_000_000_000))
     assert us.shift(2.5).shift(-2.5).equal(us)
 
 
 def test_shift_preserves_data_moves_anchor():
     us = uniform(np.arange(10.0), sr=10, t_start=0)
-    shifted = us.shift(5_000_000_000)
+    shifted = us.shift_ticks(5_000_000_000)
     assert shifted.t_start_ticks == 5_000_000_000
     assert shifted.t_end_ticks == 6_000_000_000
     assert np.array_equal(shifted.data, us.data)
@@ -320,10 +321,10 @@ def test_shift_preserves_data_moves_anchor():
 
 def test_shift_at_unix_magnitude_anchor_is_exact():
     t0 = 1_700_000_000_000_000_000
-    us = uniform(np.arange(10.0), sr=10, t_start=t0)
-    shifted = us.shift(1)  # +1 tick
+    us = uniform(np.arange(10.0), sr=10, t_start=ticks(t0))
+    shifted = us.shift_ticks(1)  # +1 tick
     assert shifted.t_start_ticks == t0 + 1
-    assert shifted.shift(-1).equal(us)
+    assert shifted.shift_ticks(-1).equal(us)
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +334,7 @@ def test_shift_at_unix_magnitude_anchor_is_exact():
 
 def test_multi_mic_slice_keeps_mic_axis():
     data = np.random.RandomState(0).randn(4, 100).astype(np.float64)
-    us = uniform(data, sr=100, dims=("mic", "time"), t_start=10_000_000_000)
+    us = uniform(data, sr=100, dims=("mic", "time"), t_start=ticks(10_000_000_000))
     sliced = us.ticks[10_370_000_000:10_830_000_000]
     assert sliced.shape[0] == 4  # mic axis untouched
     assert sliced.dims == ("mic", "time")

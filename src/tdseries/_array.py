@@ -6,15 +6,13 @@ slicing algebra, and they are centralised here so every backend behaves
 identically.  We lean on ``array-api-compat`` to smooth over the gaps between
 each library's native namespace and the standard.
 
-The *index* layer (``indexes.py``) is deliberately numpy-`int64` throughout —
-indexes are small host-side metadata and the exact-tick arithmetic invariant
-depends on it.  Only the payload array is backend-polymorphic, and it flows
-through the five functions below.
+The *index* layer (``indexes.py``) stays on the host in exact NumPy int64
+ticks. Basic slicing works even for non-Array-API readers.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 from array_api_compat import (
@@ -24,6 +22,22 @@ from array_api_compat import (
     is_numpy_array,
     is_torch_array,
 )
+
+
+class Sliceable(Protocol):
+    """Minimal payload interface for Series construction and basic window reads.
+
+    Indexing must accept a tuple of slices and return a backend array. Fancy
+    indexing additionally requires integer arrays or Array API support.
+    """
+
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+    @property
+    def ndim(self) -> int: ...
+    @property
+    def dtype(self) -> Any: ...
+    def __getitem__(self, key: tuple[Any, ...], /) -> Any: ...
 
 
 def is_tensor(x: Any) -> bool:
@@ -57,6 +71,8 @@ def take(data: Any, axis: int, sel: Any) -> Any:
         return _along(data, axis, sel)
     if isinstance(sel, (int, np.integer)):
         return _along(data, axis, int(sel))
+    if not is_array_api_obj(data):
+        return _along(data, axis, sel)
     xp = array_namespace(data)
     indices = xp.asarray(sel, device=device(data))
     if indices.dtype == xp.bool:

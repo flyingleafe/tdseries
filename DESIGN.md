@@ -42,6 +42,11 @@ for stamps, `[start, end)` edge pairs for spans).
 `shift` is O(1) everywhere (only the scalar anchor moves; stored content is
 anchor-relative).
 
+Public time inputs default to seconds for both integers and floats, scalar
+or array. `td.ticks`, `td.ms` and `td.us` mark units. Tick-named fields,
+`.ticks[...]`, `.shift_ticks`, `.slice_ticks`, low-level `TimeIndex` methods
+taking `*_ticks`, and the legacy `GridIndex.create(dur=...)` are exact ticks.
+
 ## `Series` — the leaf (`tdseries/series.py`)
 
 Frozen dataclass, `eq=False`:
@@ -72,7 +77,7 @@ default `RangeIndex(size)`), `dim_size(name)`.
 Accessors (each a tiny helper object with `__getitem__`):
 
 - `s.time[a:b]` — **seconds**: floats quantised once via `secs_to_ticks`; an
-  `int` here means whole seconds (`seconds_to_ticks_exact`); `None` bounds =
+  `int` here means whole seconds; `None` bounds =
   domain bounds; slice step forbidden (`ValueError`). Delegates to
   `slice_ticks`.
 - `s.ticks[a:b]` — **ticks**: ints only (`TypeError` for floats); `None`
@@ -89,7 +94,7 @@ Methods:
 
 - `slice_ticks(a, b) -> Series` — time-slice: `tindex.slice(a, b)` → apply
   positional selection along the time axis, replace `indexes["time"]`.
-- `shift(dt) -> Series` — `to_ticks` coercion (float = seconds, int = ticks);
+- `shift(dt) -> Series` — seconds or an explicit unit;
   O(1); atemporal series raise `ValueError`.
 - `concat(other) -> Series` — glue along time. Requires
   identical `dims`, matching data-presence, equal non-time indexes
@@ -100,16 +105,12 @@ Methods:
 - `take_dim(name, sel) -> Series` — positional selection along a named
   non-time dim; co-updates that dim's stored index via `.take(sel)` (dropped
   index for int sel); int sel removes the dim from `dims`.
-- `interpolate(times, kind="linear", fill="clamp") -> np.ndarray` — ported
-  semantics from `UniformSeries.interpolate`/`EventSeries.interpolate`:
-  linear only; fill ∈ {"clamp","nan","error"}; query times float seconds or
-  int ticks; works for `GridIndex` (grid = `sample_times()`) and `StampIndex`
-  (grid = `abs_stamps`); `SpanIndex` → `TypeError`. Generalised to any time
-  axis position via `np.moveaxis` (time axis of the result stays where it is
-  in `dims`). Data converted with `to_numpy_f64`.
-- `resample(new_sr, kind="linear") -> Series` — ported from
-  `UniformSeries.resample` / `EventSeries.interpolate_uniform`: evaluate on a
-  fresh phase-0 grid over the same declared domain, result gets a `GridIndex`.
+- `interpolate(times, kind="linear", fill="clamp") -> np.ndarray` — evaluate
+  grid or stamp data in absolute time, keeping the time axis in place. Returns
+  NumPy float64. Supported kinds: linear, previous and nearest.
+- `resample(new_sr, kind="linear") -> Series` — evaluate on a phase-zero
+  grid over the same declared domain. `resample_on(target)` uses a supplied
+  index or Series instead.
 - `equal(other) -> bool` (exact: dims, indexes `.equal`, data
   `array_equal`), `__eq__` delegating (NotImplemented for non-Series).
 - `with_data(new_data) -> Series` — same shape check; `map_data(fn)` sugar.
@@ -124,8 +125,7 @@ wrap(data, dims=None, indexes=None)                          # atemporal; dims d
 ```
 
 `events`/`spans` with `values=None` build index-only Series (`data=None`,
-`dims=("time",)`). Timestamp/bound arrays: float = seconds (quantised once),
-int = ticks — matching the old `from_events`/`from_segments`.
+`dims=("time",)`). Mark timestamp arrays in nanoseconds with `td.ticks(array)`.
 
 ## `Frame` — the pytree node (`tdseries/frame.py`)
 
@@ -145,10 +145,11 @@ Time anchoring (ported from `TimeFrame`): the frame owns the single absolute
 anchor `t_start_ticks` + `dur_ticks` (hull of temporal children, inferred when
 not given; validated to cover them; `(0, 0)` if none). Temporal children are
 stored **relative** (constructor re-bases incoming absolute children by
-`shift(-t_start_ticks)`); `frame[key]` hands back the child re-anchored to
-absolute time (O(1)). Extracting then mutating never touches the parent —
-everything is immutable. Internal `_from_local` classmethod bypasses
-re-basing/validation.
+`shift_ticks(-t_start_ticks)`); `frame[key]` hands back the child re-anchored to
+absolute time (O(1) in recording size). Structural mappings are read-only;
+payloads and arbitrary Python metadata may alias the caller's data. Internal
+`_from_local` bypasses re-basing/validation. When a temporal subtree is
+sliced into a gap, it retains its time domain even if only metadata survives.
 
 **Tree-wide dim validation** (recursively over all Series leaves, `"time"`
 excluded): for each dim name, all `RangeIndex` occurrences must agree in size;
@@ -175,9 +176,9 @@ API:
     temporal child is clipped to its overlap with the window and dropped if
     disjoint; invariant entries pass through.
   - concat: `other` is glued so its domain starts at `self.t_end_ticks`;
-    union of keys; temporal∧temporal → child concat (shift other by
-    `self.dur_ticks - other.t_start_ticks` relative to frames' anchors, as in
-    `TimeFrame.concat`); invariant∧invariant → must be `.equal`/`==`
+    union of keys; temporal children keep their offsets in their enclosing
+    frames. Gaps between sparse children are empty time; an unrepresentable
+    grid gap raises. Invariant∧invariant → must be `.equal`/`==`
     (`IncompatibleError` on conflict), keep one; one-sided entries carried
     over (temporal ones shifted); temporal∧invariant → `IncompatibleError`.
 - dim ops (recursive over the tree, non-Series entries untouched, Series
@@ -195,13 +196,11 @@ Frame invariant (property-tested, composed across all leaf kinds):
 
     frame.ticks[a:b].concat(frame.ticks[b:c]) == frame.ticks[a:c]
 
-## Operators (decided 2026-07-02)
+## Operators
 
-Arithmetic dunders (`+`, `*`, ...) are **reserved for aligned element-wise
-operations** (mixing, gain), matching numpy/xarray intuition — a video-editor
-mix should read `0.5 * a + 0.3 * b`.  Concatenation is the named `.concat()`
-method only; `__add__` is NOT concat.  Until the align/apply layer lands
-(below), the arithmetic dunders are simply absent.
+Series `+`, `-`, `*` and `/` are strict aligned element-wise operations.
+Concatenation is `.concat()` or `td.concat(iterable)` for a single multiway
+join; never `+`. Frames have no arithmetic operators.
 
 ## Exact rational sample rates (decided 2026-07-02)
 
@@ -214,13 +213,21 @@ arithmetic (`divmod` against `TICKS_PER_SECOND * sr_den`), the epsilon
 fallback is deleted outright, and **isomorphism roundtrips preserve the index
 exactly**:
 
-    inverse_spec(forward_spec(idx)).equal(idx)      # wav -> STFT -> iSTFT -> wav
+    spec.inverse_index(spec.output_index(idx), idx.n,
+                       extent=(idx.t_start_ticks, idx.t_end_ticks)).equal(idx)
+
+`exact_phase` is a rational number of cells, while `phase` is its float
+view. Cuts on a common grid meet exactly. Independently rounded durations
+allow at most half a tick per contributing grid, capped at 0.1 cells.
+An inverse needs the original sample count (a hop loses length information)
+and, for sub-sample cuts, the original tick extent. Empty output has no
+unique inverse.
 
 Constructors accept `int`, integral `float`, `fractions.Fraction`, or a
 `(num, den)` tuple; non-integral floats are rejected (pass the exact
 fraction instead).
 
-## Transforms, alignment, streaming — v1.1 design (agreed, not yet implemented)
+## Transforms, alignment, streaming
 
 Regularizer domains used to pressure-test these decisions: the drone project
 (audio+telemetry), video-editor backend, finance (ticks/bars/as-of joins),
@@ -248,7 +255,7 @@ used for exactly two derived quantities:
    GridIndex(rate/hop, anchor', phase')`; frame-center alignment is
    expressed through the existing `phase` mechanism (center=True gives
    output phase -0.5).
-2. **pullback** — `spec.required_input(a, b)`: the input tick window needed
+2. **pullback** — `spec.required_input(idx, a, b)`: the input tick window needed
    to compute output window `[a, b)` (receptive-field arithmetic).  This
    powers patch inference and streaming.
 
@@ -290,21 +297,20 @@ Three orthogonal primitives instead of an n-ary op zoo:
 Streaming introduces no new ontology; the exactness algebra is the
 correctness proof for chunking:
 
-    f(x).ticks[a:b] == f(x.ticks[a-left : b+right]).ticks[a:b]
+    x.transform(fn, time=spec).ticks[a:b] == x.transform(fn, time=spec, output_ticks=(a, b))
 
 with `left`/`right` from the spec pullback — property-testable.  Three thin
 pieces make it real:
 
-1. **Lazy leaf protocol** (v1 scope: protocol only): `Series.data` requires
-   only `shape`, `dtype`, `ndim`, and `__getitem__` returning an ndarray.
-   numpy views already make slicing zero-copy and `np.memmap` works today;
-   video decoders (PyAV/decord) plug in later behind a small adapter.
-2. **Stateless pull execution**: `frame.stream(start, chunk)` yields
-   successive `frame.ticks[t : t+chunk)`; a transform in the pipeline pulls
-   its `required_input` window per chunk.  Stateful streaming (RNN carry)
-   is explicitly out of scope — that state belongs to the model.
-3. **Streaming mixing** is per-chunk `align(union, fill=0)` — no special
-   case.
+1. **Lazy leaf protocol**: `td.Sliceable` requires `shape`, `dtype`, `ndim`
+   and `__getitem__` returning an array. Only basic slicing is required for
+   contiguous windows. NumPy views and memory maps already qualify.
+2. **Stateless pull**: `frame.windows(duration, stride=None, partial=False)`
+   yields successive windows. `td.windows(source, ..., keys=...)` accepts
+   any `FrameSource` with tick bounds and `read_ticks`, so the caller can
+   project before reading. No dataset, storage, cache or pipeline runtime.
+3. **Mixing** uses explicit `align(domain="union", fill=0)` on a shared
+   target grid. Window ownership is defined in global output coordinates.
 
 ## The motivating example
 
@@ -330,7 +336,7 @@ one = frame["rps"]                   # absolute-time Series; frame unchanged
   design (make fields required, hoist optionality into constructors, narrow
   with `isinstance`) rather than suppressing.
 - Frozen dataclasses, exact int64 tick arithmetic, no float tolerances
-  outside the documented `phase`/`INDEX_EPSILON` cases.
+  in time cuts or index equality. Point interpolation resolves to half a tick.
 
 ## Non-goals (v1)
 

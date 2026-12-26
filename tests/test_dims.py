@@ -14,6 +14,7 @@ from tdseries import (
     Series,
     events,
     spans,
+    ticks,
     uniform,
     wrap,
 )
@@ -36,9 +37,9 @@ def _motivating_frame() -> Frame:
         {
             "audio": uniform(audio_8xT, sr=44100, dims=("mic", "time")),
             "mic_pos": wrap(pos_8x3, dims=("mic", None)),
-            "rps": events(ts, rps_4xM, dims=("rotor", "time"), t_start=0, t_end=5_000_000_000),
+            "rps": events(ticks(ts), rps_4xM, dims=("rotor", "time"), t_start=0, t_end=5),
             "rotor_pos": wrap(rpos_4x3, dims=("rotor", None)),
-            "vad": spans(starts, ends, t_start=0, t_end=5_000_000_000),
+            "vad": spans(ticks(starts), ticks(ends), t_start=0, t_end=5),
             "meta": Frame({"recording_id": "FLY124"}),
         }
     )
